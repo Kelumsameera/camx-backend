@@ -8,9 +8,19 @@ Both checkout routes require an `Idempotency-Key` header (8–128 letters/digits
 
 A unique partial index on `(idempotencyScope, idempotencyKey)` enforces concurrent uniqueness. Existing unscoped records remain unchanged; the old nonunique single-key index need not be dropped. Environments with autoIndex disabled must create the compound unique index before using checkout.
 
-Admin `PUT /api/orders/:orderId` with status `cancelled` cancels unpaid/unfulfilled orders and restores inventory once in a transaction. Missing products abort the entire cancellation for reconciliation. Paid or fulfilled orders require a refund/return workflow and are rejected. Cancelled orders cannot be reopened by ordinary status updates. Cancellation records the actor and time. Bank rejection marks payment Failed; admins may then cancel the order to release its stock.
+Admin `PUT /api/orders/:orderId` with status `cancelled` cancels unpaid/unfulfilled orders and restores inventory once in a transaction. Missing products abort the entire cancellation for reconciliation. Paid orders are refunded instead. Cancelled orders cannot be reopened by ordinary status updates. Cancellation records the actor and time. Bank rejection marks payment Failed; admins may then cancel the order to release its stock.
 
-Run unit tests with `npm test`. To run real transaction/concurrency tests, set `CAMX_INTEGRATION=1` and run `node --test tests/transactions.integration.test.js` from the backend directory. This uses MONGO_URI to create a uniquely named disposable `camx_tx_test_*` database, verifies concurrent checkout/cancellation and failure recovery, then deletes only that generated database. The DB account requires privileges for that test database. No production orders/products are used.
+## Tests
+
+The tests need a local MongoDB replica set and only ever run against `localhost`:
+
+```bash
+mongod --dbpath <empty folder> --port 27099 --replSet camxtest
+mongosh --port 27099 --eval "rs.initiate()"     # first time only
+TEST_MONGO_URI="mongodb://127.0.0.1:27099/camx_test?replicaSet=camxtest" npm test
+```
+
+Without `TEST_MONGO_URI` the suite is skipped locally and fails on CI. Feature status, deployment and rollback are described in the frontend repository under `docs/`.
 
 ## Bank Transfer verification
 
@@ -92,14 +102,10 @@ Current frontend search/filter screens fetch every API page through a shared col
 
 Specification `featureData` supports safe HTML tables and structured JSON features. Both product creation and update use the same sanitizer; executable tags, event handlers and unsafe URLs are removed. HTML stripped from historical records cannot be reconstructed and must be re-imported. Review requests include optional authentication, verified purchase requires a paid non-cancelled order, and votes update from successful server responses.
 
-Stage 5 validation: 43 backend tests passed (integration skipped in the default run), 12 isolated MongoDB integration tests passed, 8 frontend tests passed, lint clean and production build passed. Local paginated products/orders/users APIs and products/orders pages returned HTTP 200.
-
 ## Authentication and deployment
 `npm start` runs Node; `npm run dev` runs nodemon. Startup validates MONGO_URI/SECRET_KEY/PORT and connects MongoDB before listening. Production requires a strong SECRET_KEY (32+ characters) and explicit CORS_ALLOWED_ORIGINS. `TRUST_PROXY_HOPS` defaults to 0; set it to the verified reverse proxy hop count, never an arbitrary trust-all value. `/health/live` checks the process; `/health/ready` performs a database ping and returns 503 when unavailable.
 
 Authenticated requests require an active database account and use its current role/block status. Database failure returns 503. Password resets generate cryptographic six-digit OTPs, store keyed hashes, enforce ten-minute expiry independently of TTL cleanup, and cap attempts at five per issuance. OTP consumption and password/token-version update commit in one transaction. Existing sessions expire after reset; older plaintext reset codes must be reissued. Email sending requires EMAIL/GMAIL_APP_PASSWORD. Actual email delivery and production proxy/deployment have not been tested.
 
-GitHub workflows run tests; frontend additionally runs lint/build. Integration tests remain opt-in and use a disposable database. Before enabling bank transfer, supply real bank settings. Configure delivery prices separately; paid refunds/returns and large-catalogue server-side filtering remain follow-up work.
+GitHub workflows run the tests against a temporary MongoDB; the frontend also runs lint and build.
 
-### Security audit checkpoint (11 October 2026)
-Updated Next.js to locked 16.4.0, Axios and affected transitive packages, and Nodemailer to 10.x; nodemon now belongs to development dependencies. `npm audit --omit=dev`: backend 0 findings; frontend 5 moderate findings in typography/selector-parser and Mammoth/argparse/sprintf-js chains, with 0 high/critical. Full development audits additionally report braces-related tooling findings (backend nodemon, frontend ESLint). Automatic force fixes propose incompatible downgrades and were not applied. Production release should evaluate removal/replacement or compatible upstream patches for remaining import/parser tooling.
