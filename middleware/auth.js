@@ -36,6 +36,7 @@ export async function authenticate(req, res, next) {
       return next();
     }
     req.session = session;
+    res.set("Cache-Control", "no-store"); // Answers for one person must never be kept by a shared cache.
     if (session.mfaPending) { req.pendingUser = user; return next(); }
     const { _id, email, firstName, lastName, role, isEmailVerified, isBlocked, image } = user;
     req.user = { _id, id: _id, email, firstName, lastName, role, isEmailVerified, isBlocked, image, mfaEnabled: Boolean(user.mfa?.enabled), mfaSetupRequired: isStaffRole(role) && !user.mfa?.enabled && mfaRequired() };
