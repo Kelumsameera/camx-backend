@@ -1,0 +1,15 @@
+import logger from "./logger.js";
+
+export const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+
+// Wraps a request handler: known problems become their own answer, anything else is logged and stays private.
+export const guard = (work, duplicate = "This was already saved.") => async (req, res) => {
+  try { return await work(req, res); }
+  catch (error) {
+    if (error.code === 11000) return res.status(409).json({ success: false, message: duplicate });
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+    if (error.name === "ValidationError") return res.status(400).json({ success: false, message: Object.values(error.errors)[0]?.message || "Check the details." });
+    logger.error("Request failed", error, { path: req.originalUrl.split("?")[0] });
+    return res.status(500).json({ success: false, message: "Unable to complete this request." });
+  }
+};

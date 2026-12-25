@@ -99,6 +99,18 @@ const productSchema = new mongoose.Schema(
       default: true,
       index: true,
     },
+    attributes: [{ _id: false, name: String, value: String }], // Structured specifications, used for comparison.
+    warranty: { months: { type: Number, default: null }, type: { type: String, default: "" }, note: { type: String, default: "" } },
+    condition: { type: String, enum: ["", "new", "open_box", "refurbished", "used"], default: "" }, // Empty: not stated.
+    compatibility: [{ _id: false, item: String, status: { type: String, enum: ["yes", "no", "unknown"], default: "unknown" }, note: String }],
+    videos: [String], // YouTube video IDs
+    documents: [{ _id: false, title: String, url: String }],
+    accessories: [String],
+    boughtTogether: [String],
+    bundleItems: [{ _id: false, productId: String, variantSku: { type: String, default: "" }, quantity: { type: Number, min: 1 } }],
+    preorder: { enabled: { type: Boolean, default: false }, remaining: { type: Number, default: 0, min: 0 }, availableFrom: { type: Date, default: null }, note: { type: String, default: "" } },
+    trackSerials: { type: Boolean, default: false },
+    reorderLevel: { type: Number, default: 5, min: 0 },
     shippingOptions: {
       type: shippingOptionsSchema,
       default: undefined,
@@ -113,6 +125,7 @@ productSchema.index({ category: 1, isAvailable: 1, createdAt: -1 });
 productSchema.index({ isAvailable: 1, stock: 1 });
 productSchema.index({ isAvailable: 1, price: 1 });
 productSchema.index({ isFeatured: 1, createdAt: -1 });
+productSchema.index({ barcode: 1 });
 productSchema.index({ sku: 1 }, { unique: true, partialFilterExpression: { sku: { $gt: "" } } });
 
 const Product = mongoose.models.Product || mongoose.model("Product", productSchema);

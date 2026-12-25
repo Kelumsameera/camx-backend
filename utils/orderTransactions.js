@@ -9,6 +9,8 @@ import { notifyLowStock, notifyOrder } from "./mailer.js";
 import { shippingConfig } from "./shipping.js";
 import Coupon from "../models/Coupon.js";
 import PaymentTransaction from "../models/PaymentTransaction.js";
+import { moveStock } from "./stock.js";
+import { takesPreorder } from "./productExtras.js";
 import { allowedTransitions } from "./orderStatus.js";
 import { calculateFinancials, cents, discountPercentage } from "./orderFinancials.js";
 
@@ -38,8 +40,9 @@ export function resolveLine(product, item) {
     source = product.variants.find((variant) => variant.sku === item.variantSku);
     if (!source) throw new OrderError(400, `Please choose an option for ${product.name}.`);
   } else if (item.variantSku) throw new OrderError(400, `That option of ${product.name} is no longer available.`);
-  if (source.stock < item.quantity) unavailable();
-  return { price: Number(source.price), variantSku: item.variantSku || "", variantName: item.variantSku ? source.name : "", image: source.image || product.images?.[0] || "" };
+  const preorder = source.stock < item.quantity;
+  if (preorder && !takesPreorder(product, item.quantity)) unavailable();
+  return { preorder, price: Number(source.price), variantSku: item.variantSku || "", variantName: item.variantSku ? source.name : "", image: source.image || product.images?.[0] || "" };
 }
 
 export class OrderError extends Error {
@@ -119,20 +122,25 @@ export async function createOrderTransaction(checkout) {
       const items = [];
       for (const item of checkout.items) {
         const line = resolveLine(await Product.findOne({ productId: item.productId }, null, { session }), item);
-        const filter = { productId: item.productId, stock: { $gte: item.quantity }, ...(line.variantSku ? { variants: { $elemMatch: { sku: line.variantSku, stock: { $gte: item.quantity } } } } : {}) };
-        const product = await Product.findOneAndUpdate(filter, { $inc: { stock: -item.quantity, ...(line.variantSku ? { "variants.$.stock": -item.quantity } : {}) } }, { session, returnDocument: "after" });
+        if (line.preorder) {
+          const taken = await Product.updateOne({ productId: item.productId, "preorder.enabled": true, "preorder.remaining": { $gte: item.quantity } }, { $inc: { "preorder.remaining": -item.quantity } }, { session });
+          if (taken.modifiedCount !== 1) throw new OrderError(400, `Pre-orders are full: ${item.productId}.`);
+        }
+        const filter = line.preorder ? { productId: item.productId } : { productId: item.productId, stock: { $gte: item.quantity }, ...(line.variantSku ? { variants: { $elemMatch: { sku: line.variantSku, stock: { $gte: item.quantity } } } } : {}) };
+        const product = line.preorder ? await Product.findOne(filter, null, { session }) : await Product.findOneAndUpdate(filter, { $inc: { stock: -item.quantity, ...(line.variantSku ? { "variants.$.stock": -item.quantity } : {}) } }, { session, returnDocument: "after" });
         if (!product) throw new OrderError(400, `Product unavailable or insufficient stock: ${item.productId}.`);
-        if (product.stock <= 5 && product.stock + item.quantity > 5) crossed.push({ name: product.name, stock: product.stock });
-        movements.push({ productId: item.productId, productName: product.name, variantSku: line.variantSku, change: -item.quantity, reason: "order", actorEmail: checkout.userEmail });
-        if (product.stock === 0) await Product.updateOne({ productId: item.productId }, { $set: { isAvailable: false } }, { session });
-        const price = line.price;
+        const level = product.reorderLevel ?? 5;
+        if (!line.preorder && product.stock <= level && product.stock + item.quantity > level) crossed.push({ name: product.name, stock: product.stock });
+        if (!line.preorder) movements.push({ productId: item.productId, productName: product.name, variantSku: line.variantSku, change: -item.quantity, reason: "order", actorEmail: checkout.userEmail });
+        if (product.stock === 0 && !product.preorder?.enabled) await Product.updateOne({ productId: item.productId }, { $set: { isAvailable: false } }, { session });
+        const price = checkout.agreed ? checkout.agreed.prices[`${item.productId}|${line.variantSku}`] : line.price;
         if (!Number.isFinite(price) || price < 0) throw new OrderError(409, "Product pricing is unavailable.");
         pricedProducts.push({ price, quantity: item.quantity, shippingOptions: product.shippingOptions });
-        items.push({ productId: product.productId, name: product.name, variantSku: line.variantSku, variantName: line.variantName, quantity: item.quantity, unitPrice: price, image: line.image });
+        items.push({ productId: product.productId, name: product.name, variantSku: line.variantSku, variantName: line.variantName, quantity: item.quantity, unitPrice: price, image: line.image, preorder: line.preorder });
       }
       const subtotalCents = pricedProducts.reduce((sum, product) => sum + cents(product.price, "Product price", 409) * product.quantity, 0);
       const coupon = await resolveCoupon(checkout.couponCode, subtotalCents, { session, emails: [checkout.userEmail, checkout.customer.email], redeem: true });
-      const financials = calculateFinancials(pricedProducts, { shipping, couponCents: coupon?.discountCents || 0, isPOS: checkout.isPOS, district: checkout.customer.district, discountPercent: checkout.discountPercent });
+      const financials = calculateFinancials(pricedProducts, checkout.agreed ? { shipping: { flatRate: checkout.agreed.delivery }, couponCents: cents(checkout.agreed.discount), district: checkout.customer.district } : { shipping, couponCents: coupon?.discountCents || 0, isPOS: checkout.isPOS, district: checkout.customer.district, discountPercent: checkout.discountPercent });
       if (checkout.expectedTotal !== undefined && cents(checkout.expectedTotal) !== cents(financials.total)) throw new OrderError(409, "Prices or delivery charges changed. Refresh your order quote before paying.");
       if (checkout.bankTransfer && cents(checkout.bankTransfer.transferredAmount) !== cents(financials.total)) throw new OrderError(400, "Transferred amount must match the server-calculated order total.");
       const order = new Order({
@@ -172,6 +180,11 @@ export async function restockItems(order, lines, session, actorEmail, reason = "
   for (const line of lines) {
     const item = order.items.find((entry) => entry.productId === line.productId && (entry.variantSku || "") === (line.variantSku || ""));
     if (!item || !Number.isSafeInteger(line.quantity) || line.quantity <= 0 || line.quantity > item.quantity - (item.restockedQuantity || 0)) throw new OrderError(409, "Those items were already returned to stock.");
+    if (item.preorder) { // Nothing was taken from stock yet, only a pre-order place.
+      await Product.updateOne({ productId: item.productId }, { $inc: { "preorder.remaining": line.quantity } }, { session });
+      item.restockedQuantity = (item.restockedQuantity || 0) + line.quantity;
+      continue;
+    }
     const update = await Product.updateOne({ productId: item.productId }, [{ $set: {
       isAvailable: { $cond: [{ $lte: ["$stock", 0] }, true, "$isAvailable"] },
       stock: { $add: ["$stock", line.quantity] },
@@ -188,6 +201,7 @@ const restoreInventory = (order, session, reason, actorEmail) => restockItems(or
 // Takes stock and the coupon again for an order that timed out. Returns false, changing nothing, if anything is sold out.
 export async function reserveAgain(order, session) {
   if (!order.stockRestored) return false;
+  if (order.items.some((item) => item.preorder)) return false; // Pre-order places are not taken again automatically.
   for (const item of order.items) {
     const product = await Product.findOne({ productId: item.productId }).session(session);
     const source = item.variantSku ? product?.variants.find((variant) => variant.sku === item.variantSku) : product;
@@ -254,4 +268,18 @@ export async function releaseUnpaidOrder(orderId, note) {
   if (!order) return null;
   try { return await cancelOrderTransaction(orderId, "system", { note, onlyUnpaidCard: true }); }
   catch (error) { if (error.statusCode === 409) return null; throw error; }
+}
+
+// Moves an order one step on. Preparing it takes the stock of pre-ordered items, so it waits until they have arrived.
+export async function advanceOrder(orderId, status, actorEmail, { note, courier, trackingNumber }) {
+  return inOrderTransaction({ orderId }, async (order, session) => {
+    if (!allowedTransitions(order).includes(status)) throw new OrderError(409, `This order cannot move from ${order.status} to ${status}. Check its payment and current status.`);
+    if (["processing", "packed", "shipped"].includes(status)) for (const item of order.items.filter((entry) => entry.preorder)) {
+      await moveStock({ productId: item.productId, variantSku: item.variantSku, change: -item.quantity, reason: "preorder", session, actorEmail, reference: order.orderId });
+      item.preorder = false;
+    }
+    order.status = status;
+    if (status === "shipped") Object.assign(order, { courier, trackingNumber });
+    order.statusHistory.push({ status, actorEmail, note });
+  });
 }

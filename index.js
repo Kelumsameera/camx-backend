@@ -27,6 +27,8 @@ import categoryRouter from "./routes/categoryRouter.js";
 import { couponRouter, settingsRouter, newsletterRouter, logRouter } from "./routes/storeRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
 import contentRouter from "./routes/contentRoutes.js";
+import quoteRouter from "./routes/quoteRoutes.js";
+import { sendStockAlerts } from "./controllers/catalogueController.js";
 import emailRouter from "./routes/emailRouter.js";
 
 dotenv.config();
@@ -110,6 +112,7 @@ app.use("/api/settings", settingsRouter);
 app.use("/api/newsletter", newsletterRouter);
 app.use("/api/logs", logRouter);
 app.use("/api/emails", emailRouter);
+app.use("/api/quotes", quoteRouter);
 app.use("/api/content", contentRouter);
 
 // Health check / root route
@@ -148,6 +151,7 @@ export async function startServer() {
   startEmailWorker();
   // Card orders hold stock while the customer pays; free it when they never do.
   setInterval(() => settleWaitingCardOrders().catch((error) => logger.error("Releasing unpaid orders failed", error)), 5 * 60000).unref();
+  setInterval(() => sendStockAlerts().catch((error) => logger.error("Stock alerts failed", error)), 60000).unref();
   return app.listen(port, () => logger.info(`Server running on port ${port}`));
 }
 // Tests import the app without starting it. Anything else starts, and only ever reaches its own environment's database.

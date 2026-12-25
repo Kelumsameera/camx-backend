@@ -27,6 +27,7 @@ const orderItemSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
+    preorder: { type: Boolean, default: false }, // Sold before it was in stock; stock is taken when it is prepared.
     restockedQuantity: { type: Number, default: 0, min: 0 },
     image: {
       type: String,

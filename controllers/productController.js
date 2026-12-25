@@ -5,6 +5,7 @@ import Category from "../models/Category.js";
 import InventoryLog from "../models/InventoryLog.js";
 import Review from "../models/review.js";
 import { can } from "../middleware/auth.js";
+import { readExtras } from "../utils/productExtras.js";
 import { sanitizeHtml, sanitizeText, sanitizeSpecifications } from "../utils/xssSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
 import logger from "../utils/logger.js";
@@ -20,7 +21,7 @@ async function resolveCategory(categoryId) {
 
 // Catalogue fields shared by create and update. Only fields present in the body are returned.
 function readDetails(body) {
-  const details = {};
+  const details = readExtras(body);
   for (const [field, max] of [["sku", 60], ["barcode", 60], ["seoTitle", 70], ["seoDescription", 170]]) if (typeof body[field] === "string") details[field] = sanitizeText(body[field]).slice(0, max);
   for (const field of ["isFeatured", "isPublished"]) if (typeof body[field] === "boolean") details[field] = body[field];
   if (Array.isArray(body.tags)) details.tags = body.tags.filter((tag) => typeof tag === "string").map((tag) => sanitizeText(tag).slice(0, 40)).filter(Boolean).slice(0, 20);
@@ -311,6 +312,13 @@ export async function updateProduct(req, res) {
     }
 
     Object.assign(updateDTO, readDetails(req.body));
+    if (updateDTO.bundleItems?.some((item) => item.productId === existingProduct.productId)) return res.status(400).json({ success: false, message: "A bundle cannot contain itself." });
+    if (updateDTO.preorder) {
+      if (updateDTO.preorder.enabled) updateDTO.isAvailable = req.body.isAvailable !== false;
+      // Set one by one, so places taken by customers in the meantime are kept when the number was not edited.
+      for (const [name, value] of Object.entries(updateDTO.preorder)) updateDTO[`preorder.${name}`] = value;
+      delete updateDTO.preorder;
+    }
     // Stock of a product with options is always the sum of its options.
     if (!updateDTO.variants && existingProduct.variants?.length) for (const field of ["stock", "price", "labelPrice"]) delete updateDTO[field];
 

@@ -8,7 +8,7 @@ import logger from "../utils/logger.js";
 import { generateCsv } from "../utils/csvSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
 import { getBankAccount, parseTransferDetails } from "../utils/bankTransfer.js";
-import { prepareCheckout, createOrderTransaction, cancelOrderTransaction, returnOrderTransaction, normalizeItems, resolveLine } from "../utils/orderTransactions.js";
+import { prepareCheckout, createOrderTransaction, cancelOrderTransaction, returnOrderTransaction, advanceOrder, normalizeItems, resolveLine } from "../utils/orderTransactions.js";
 
 import { allowedTransitions, TARGET_STATUSES } from "../utils/orderStatus.js";
 import { normalizeCouponCode, resolveCoupon } from "../utils/coupons.js";
@@ -216,22 +216,8 @@ export async function updateOrderStatus(req, res) {
     let order;
     if (status === "cancelled") order = await cancelOrderTransaction(orderId, req.user.email);
     else if (status === "returned") order = await returnOrderTransaction(orderId, req.user.email, { note: note.trim(), restock: restock === true });
-    else {
-      const current = await Order.findOne({ orderId });
-      if (!current) return res.status(404).json({ success: false, message: "Order not found." });
-      if (!allowedTransitions(current).includes(status)) {
-        return res.status(409).json({ success: false, message: `This order cannot move from ${current.status} to ${status}. Check its payment and current status.` });
-      }
-      // Matching the status we validated makes concurrent updates safe.
-      order = await Order.findOneAndUpdate(
-        { orderId, status: current.status, paymentStatus: current.paymentStatus },
-        { $set: { status, ...(status === "shipped" ? { courier: courier.trim(), trackingNumber: trackingNumber.trim() } : {}) }, $push: { statusHistory: { status, actorEmail: req.user.email, note: note.trim(), at: new Date() } } },
-        { returnDocument: "after", runValidators: true },
-      );
-      if (!order) return res.status(409).json({ success: false, message: "This order was just changed by someone else. Refresh and try again." });
-    }
+    else order = await advanceOrder(orderId, status, req.user.email, { note: note.trim(), courier: courier.trim(), trackingNumber: trackingNumber.trim() });
     logger.info("Order status updated", { orderId, status });
-    if (!["cancelled", "returned"].includes(status)) await notifyOrder(order); // The others queue it inside their transaction.
     return res.json({ success: true, message: `Order marked as ${status}.`, order: adminOrder(order) });
   } catch (error) {
     logger.error("UPDATE ORDER STATUS ERROR", error);
