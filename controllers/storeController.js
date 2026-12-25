@@ -3,6 +3,7 @@ import Subscriber from "../models/Subscriber.js";
 import { can } from "../middleware/auth.js";
 import { isValidEmail, parsePagination } from "../middleware/validate.js";
 import { sanitizeText } from "../utils/xssSanitizer.js";
+import { alertAddress, loadOperations, returnWindowDays } from "../utils/storeSettings.js";
 import logger from "../utils/logger.js";
 
 const TEXT_FIELDS = ["announcement", "promoTitle", "promoText", "contactPhone", "contactEmail", "contactAddress"];
@@ -54,6 +55,30 @@ export async function updateSettings(req, res) {
     logger.error("Settings update failed", error);
     return res.status(500).json({ message: "Unable to save settings." });
   }
+}
+
+const businessOf = (setting) => ({ legalName: "", registrationNumber: "", taxNumber: "", invoiceNote: "", ...setting?.business });
+export async function getBusiness(req, res) {
+  try {
+    const setting = await Setting.findOne({ key: "store" }).select("business").lean();
+    return res.json({ ...businessOf(setting), ...(can(req, "settings") ? { alertEmail: alertAddress(), returnDays: returnWindowDays() } : {}) });
+  } catch (error) { logger.error("Business settings read failed", error); return res.status(500).json({ message: "Unable to load settings." }); }
+}
+export async function updateBusiness(req, res) {
+  const { alertEmail = "", returnDays } = req.body;
+  const business = {};
+  for (const [field, max] of [["legalName", 150], ["registrationNumber", 60], ["taxNumber", 60], ["invoiceNote", 1000]]) {
+    const value = req.body[field] ?? "";
+    if (typeof value !== "string" || value.length > max) return res.status(400).json({ message: "One of the values is too long." });
+    business[field] = field === "invoiceNote" ? value.split("\n").map(sanitizeText).join("\n") : sanitizeText(value);
+  }
+  if (typeof alertEmail !== "string" || (alertEmail.trim() && !isValidEmail(alertEmail.trim()))) return res.status(400).json({ message: "Enter a valid address for alerts." });
+  if (!Number.isInteger(returnDays) || returnDays < 0 || returnDays > 365) return res.status(400).json({ message: "Returns can be open for 0 to 365 days." });
+  try {
+    await Setting.updateOne({ key: "store" }, { $set: { business, operations: { alertEmail: alertEmail.trim().toLowerCase(), returnDays } } }, { upsert: true, runValidators: true });
+    await loadOperations();
+    return res.json({ ...business, alertEmail: alertAddress(), returnDays: returnWindowDays() });
+  } catch (error) { logger.error("Business settings update failed", error); return res.status(500).json({ message: "Unable to save settings." }); }
 }
 
 export async function subscribe(req, res) {

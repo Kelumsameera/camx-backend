@@ -23,6 +23,15 @@ function transport(mode) {
     : { host: process.env.SMTP_HOST, port: Number(process.env.SMTP_PORT) || 587, secure: process.env.SMTP_SECURE === "true", ...(process.env.SMTP_USER ? { auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD } } : {}) }));
 }
 
+// Connects and signs in without sending anything.
+export async function checkTransport() {
+  const mode = mailMode();
+  if (mode === "file") return { ok: true, mode, message: "Development mode: messages are written to the .mail folder." };
+  if (!mailEnabled() || mode === "memory") return { ok: false, mode, message: "Email is not configured. Set SMTP_HOST, or EMAIL and GMAIL_APP_PASSWORD, on the server." };
+  try { await transport(mode).verify(); return { ok: true, mode, message: "The mail server accepted the sign-in." }; }
+  catch (error) { return { ok: false, mode, message: `The mail server refused: ${String(error.response || error.code || error.message).slice(0, 200)}` }; }
+}
+
 export async function deliver({ id, to, subject, html, text }) {
   const mode = mailMode();
   if (!mailEnabled()) throw new Error("Email is not configured");

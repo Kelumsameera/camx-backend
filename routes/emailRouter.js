@@ -7,6 +7,7 @@ const emailRouter = express.Router();
 emailRouter.use(allow("emails"));
 emailRouter.get("/", emails.listEmails);
 emailRouter.post("/test", emails.sendTest);
+emailRouter.post("/check", emails.checkMail);
 emailRouter.post("/:id/retry", validateObjectId("id"), emails.retryEmail);
 emailRouter.post("/:id/cancel", validateObjectId("id"), emails.cancelEmail);
 emailRouter.get("/templates", emails.listTemplates);

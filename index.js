@@ -1,5 +1,6 @@
 import { connectionOptions, resolveDatabase } from "./config/database.js";
 import { validateServerConfig } from "./utils/serverConfig.js";
+import { watchOperations } from "./utils/storeSettings.js";
 import { startEmailWorker } from "./utils/emailQueue.js";
 import { pendingIndexes } from "./utils/indexes.js";
 import express from "express";
@@ -154,6 +155,7 @@ export async function startServer() {
   logger.info("Connected to MongoDB successfully", { environment: database.name, database: mongoose.connection.name });
   // Checkout relies on unique indexes, so a database that was not migrated must not go unnoticed.
   if (!database.local) pendingIndexes().then((missing) => { if (missing.length) logger.error("Database indexes are missing: run npm run db:migrate", null, { missing: missing.map((item) => `${item.collection} ${JSON.stringify(item.key)}`) }); }).catch((error) => logger.error("Index check failed", error));
+  await watchOperations();
   startEmailWorker();
   // Card orders hold stock while the customer pays; free it when they never do.
   setInterval(() => settleWaitingCardOrders().catch((error) => logger.error("Releasing unpaid orders failed", error)), 5 * 60000).unref();

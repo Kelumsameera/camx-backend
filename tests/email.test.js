@@ -1,10 +1,13 @@
 import { after, before, beforeEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
+import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import mongoose from "mongoose";
 import { as, checkout, closeDatabase, makeProduct, models, openDatabase, register } from "./helpers.js";
 import { captured, mailMode } from "../utils/mailTransport.js";
 import { MAX_ATTEMPTS, processEmails, queueEmail } from "../utils/emailQueue.js";
+import { alertAddress, returnWindowDays } from "../utils/storeSettings.js";
 import { renderEmail } from "../emails/render.js";
 import { TEMPLATES } from "../emails/templates.js";
 
@@ -113,6 +116,60 @@ describe("email queue", () => {
     await as("put", "/api/emails/templates/welcome", admin).send({ ...wording, enabled: false });
     assert.equal(await welcome("off@test.lk"), null);
     assert.equal((await as("get", "/api/emails", await register("plain@test.lk"))).status, 403);
+  });
+
+  test("a real mail server receives the message, and a refused sign-in is reported", async () => {
+    // Speaks just enough SMTP for nodemailer; it listens on this machine only.
+    const received = [];
+    const server = net.createServer((socket) => {
+      let data = null;
+      socket.write("220 test ESMTP\r\n");
+      createInterface(socket).on("line", (line) => {
+        if (data) { if (line === ".") { received.push(data.join("\n")); data = null; socket.write("250 queued\r\n"); } else data.push(line); return; }
+        if (/^EHLO/i.test(line)) socket.write("250-test\r\n250 AUTH PLAIN\r\n");
+        else if (/^AUTH PLAIN/i.test(line)) socket.write(Buffer.from(line.split(" ")[2], "base64").toString().endsWith("right") ? "235 ok\r\n" : "535 bad credentials\r\n");
+        else if (/^DATA/i.test(line)) { data = []; socket.write("354 go\r\n"); }
+        else if (/^QUIT/i.test(line)) socket.end("221 bye\r\n");
+        else socket.write("250 ok\r\n");
+      });
+      socket.on("error", () => null);
+    });
+    await new Promise((resolve) => { server.listen(0, "127.0.0.1", resolve); });
+    const run = async (password) => {
+      const script = 'import { checkTransport, deliver } from "./utils/mailTransport.js"; const check = await checkTransport(); if (check.ok) await deliver({ id: "abc", to: "someone@test.lk", subject: "Hello", html: "<p>Hi there</p>", text: "Hi there" }); console.log(JSON.stringify(check));';
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, NODE_ENV: "development", APP_ENV: "development", SMTP_HOST: "127.0.0.1", SMTP_PORT: String(server.address().port), SMTP_USER: "shop", SMTP_PASSWORD: password, MAIL_FROM: "shop@test.lk" }, stdio: ["ignore", "pipe", "inherit"] });
+      let out = "";
+      child.stdout.on("data", (part) => { out += part; });
+      await new Promise((resolve) => { child.once("close", resolve); });
+      return JSON.parse(out);
+    };
+    try {
+      const [good, bad] = [await run("right"), await run("wrong")];
+      assert.equal(good.ok, true, JSON.stringify(good));
+      assert.equal(received.length, 1);
+      assert.match(received[0], /To: someone@test\.lk[\s\S]*Message-ID: <abc@camx\.lk>[\s\S]*Hi there/);
+      assert.equal(bad.ok, false);
+      assert.match(bad.message, /535/);
+      assert.ok(!bad.message.includes("wrong"));
+    } finally { server.close(); }
+  });
+
+  test("alerts go to the address saved in the settings, and only administrators change it", async () => {
+    const admin = await register("mail-admin4@test.lk", "admin");
+    const manager = await register("mail-manager@test.lk", "manager");
+    const body = { legalName: "Sample Ltd", registrationNumber: "PV 1", taxNumber: "", invoiceNote: "Line 1\nLine 2", alertEmail: "owner@test.lk", returnDays: 14 };
+    const save = (session, data) => as("put", "/api/settings/business", session).send(data);
+    assert.equal((await save(manager, body)).status, 403);
+    assert.equal((await save(admin, { ...body, alertEmail: "nonsense" })).status, 400);
+    assert.equal((await save(admin, { ...body, returnDays: -1 })).status, 400);
+    assert.equal((await save(admin, body)).status, 200);
+    assert.deepEqual([alertAddress(), returnWindowDays()], ["owner@test.lk", 14]);
+    const seen = (await as("get", "/api/settings/business", manager)).body;
+    assert.deepEqual([seen.legalName, seen.alertEmail], ["Sample Ltd", undefined]);
+    const open = (await as("get", "/api/settings")).body;
+    assert.ok(!JSON.stringify(open).includes("owner@test.lk") && !JSON.stringify(open).includes("Sample Ltd"));
+    assert.equal((await save(admin, { ...body, alertEmail: "" })).status, 200);
+    assert.equal(alertAddress(), "alerts@test.lk", "back to the server's own setting");
   });
 
   test("every template renders", () => {

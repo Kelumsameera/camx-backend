@@ -1,7 +1,9 @@
 import { queueEmail, queueEmailSafely } from "./emailQueue.js";
+import { alertAddress } from "./storeSettings.js";
+
+export { alertAddress };
 
 export const storeUrl = (path = "") => (process.env.STORE_URL ? `${process.env.STORE_URL.trim().replace(/\/+$/, "")}${path}` : "");
-export const alertAddress = () => (process.env.ADMIN_ALERT_EMAIL || process.env.EMAIL || "").trim();
 
 const publicOrder = ({ orderId, items, subtotal, discountGiven, shipping, total, courier, trackingNumber }) => ({
   orderId, subtotal, discountGiven, shipping, total, courier, trackingNumber,

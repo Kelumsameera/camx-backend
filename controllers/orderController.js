@@ -8,6 +8,7 @@ import logger from "../utils/logger.js";
 import { generateCsv } from "../utils/csvSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
 import { getBankAccount, parseTransferDetails } from "../utils/bankTransfer.js";
+import { returnWindowDays } from "../utils/storeSettings.js";
 import { prepareCheckout, createOrderTransaction, cancelOrderTransaction, returnOrderTransaction, advanceOrder, normalizeItems, resolveLine } from "../utils/orderTransactions.js";
 
 import { allowedTransitions, TARGET_STATUSES } from "../utils/orderStatus.js";
@@ -21,7 +22,6 @@ import { notifyOrder, orderEmail } from "../utils/mailer.js";
 import { queueEmail, queueEmailSafely } from "../utils/emailQueue.js";
 import { calculateFinancials, netTotal, paidOrderFilter, paidOrderExpression, cents } from "../utils/orderFinancials.js";
 
-const RETURN_WINDOW_DAYS = Number(process.env.RETURN_WINDOW_DAYS) || 7;
 const returnRequestOf = (order) => order.returnRequest;
 const deliveredAt = (order) => new Date(order.statusHistory?.findLast((entry) => entry.status === "delivered")?.at || order.updatedAt).getTime();
 
@@ -37,7 +37,7 @@ function customerOrder(order) {
     items: items.map(({ locations, ...item }) => item),
     statusHistory: (statusHistory || []).map(({ status, at }) => ({ status, at })),
     ...(bankTransfer ? { bankTransfer: { ...bankTransfer, audit: undefined } } : {}),
-    canReturn: order.status === "delivered" && !returnRequestOf(order) && Date.now() - deliveredAt(order) < RETURN_WINDOW_DAYS * 86400000,
+    canReturn: order.status === "delivered" && !returnRequestOf(order) && Date.now() - deliveredAt(order) < returnWindowDays() * 86400000,
     canCancel: order.status === "pending" && order.paymentStatus !== "Paid",
   };
 }

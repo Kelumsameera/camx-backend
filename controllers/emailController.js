@@ -4,7 +4,7 @@ import { renderEmail } from "../emails/render.js";
 import { TEMPLATES } from "../emails/templates.js";
 import { parsePagination } from "../middleware/validate.js";
 import { brand, queueEmail } from "../utils/emailQueue.js";
-import { mailMode } from "../utils/mailTransport.js";
+import { checkTransport, mailMode } from "../utils/mailTransport.js";
 import logger from "../utils/logger.js";
 
 const guard = (work) => async (req, res) => {
@@ -39,6 +39,8 @@ export const sendTest = guard(async (req, res) => {
   await queueEmail({ to: req.user.email, template: "email_test", data: { time: new Date().toLocaleString("en-GB", { timeZone: "Asia/Colombo" }) }, validHours: 1 });
   return res.json({ success: true, message: `A test message to ${req.user.email} is queued.` });
 });
+
+export const checkMail = guard(async (req, res) => res.json(await checkTransport()));
 
 export const listTemplates = guard(async (req, res) => {
   const saved = new Map((await EmailTemplate.find().lean()).map((item) => [item.key, item]));
