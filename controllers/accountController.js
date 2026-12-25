@@ -1,3 +1,5 @@
+import Ticket from "../models/Ticket.js";
+import { eraseTickets } from "./supportController.js";
 import mongoose from "mongoose";
 import User from "../models/User.js";
 import Product from "../models/Product.js";
@@ -132,6 +134,9 @@ export async function deleteAccount(req, res) {
   try {
     const open = await Order.exists({ userEmail: req.user.email, status: { $in: ["pending", "paid", "confirmed", "processing", "packed", "shipped"] } });
     if (open) return res.status(409).json({ success: false, message: "You have an order in progress. You can delete your account once it is delivered or cancelled." });
+    const claim = await Ticket.exists({ userEmail: req.user.email, "claim.stage": { $in: ["requested", "approved", "received", "supplier"] } });
+    if (claim) return res.status(409).json({ success: false, message: "You have an open return or warranty claim. You can delete your account once it is finished." });
+    await eraseTickets(req.user.email);
     await Promise.all([User.deleteOne({ _id: req.user._id }), Session.deleteMany({ userId: req.user._id }), LoginEvent.deleteMany({ $or: [{ userId: req.user._id }, { email: req.user.email }] })]);
     clearCookies(res);
     return res.json({ success: true, message: "Your account was deleted." });

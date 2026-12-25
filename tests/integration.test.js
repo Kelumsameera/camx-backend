@@ -252,7 +252,7 @@ describe("CAMX API", () => {
     assert.deepEqual((await find(`q=${placed.orderId}`)).map((order) => order.orderId), [placed.orderId]);
     assert.equal((await find(`q=${placed.orderId}&status=shipped`)).length, 0);
     assert.equal((await find("q=(((")).length, 0);
-    assert.equal((await find(`q=${placed.orderId}`, other)).length, 0, "customers cannot search other orders");
+    assert.ok((await find(`q=${placed.orderId}`, other)).every((order) => order.userEmail === "other@test.lk"), "customers only ever see their own orders"); // They may have won the coupon race above.
 
     const guest = await as("post", "/api/reviews").send({ productId: String(sample._id), name: "Guest Buyer", rating: 5, title: "Nice", comment: "Fine" });
     assert.equal(guest.body.review.status, "pending");

@@ -14,6 +14,9 @@ import { allowedTransitions, TARGET_STATUSES } from "../utils/orderStatus.js";
 import { normalizeCouponCode, resolveCoupon } from "../utils/coupons.js";
 import { payhereConfig } from "../utils/payhere.js";
 import { shippingConfig } from "../utils/shipping.js";
+import { RETURN_REASONS } from "../models/Ticket.js";
+import { openReturn, rejectReturnTicket } from "./supportController.js";
+import { sanitizeText } from "../utils/xssSanitizer.js";
 import { notifyOrder, orderEmail } from "../utils/mailer.js";
 import { queueEmail, queueEmailSafely } from "../utils/emailQueue.js";
 import { calculateFinancials, netTotal, paidOrderFilter, paidOrderExpression, cents } from "../utils/orderFinancials.js";
@@ -28,7 +31,7 @@ function adminOrder(order) {
 
 // Customers never receive staff identities, audit notes or checkout internals.
 function customerOrder(order) {
-  const { idempotencyKey, idempotencyScope, requestFingerprint, paymentAudit, cancelledBy, statusHistory, bankTransfer, __v, ...rest } = order.toObject();
+  const { idempotencyKey, idempotencyScope, requestFingerprint, paymentAudit, cancelledBy, tillSession, statusHistory, bankTransfer, __v, ...rest } = order.toObject();
   return {
     ...rest,
     statusHistory: (statusHistory || []).map(({ status, at }) => ({ status, at })),
@@ -243,9 +246,12 @@ export async function requestReturn(req, res) {
     const current = await Order.findOne({ orderId: req.params.orderId, userEmail: req.user.email.toLowerCase() });
     if (!current) return res.status(404).json({ success: false, message: "Order not found." });
     if (!customerOrder(current).canReturn) return res.status(409).json({ success: false, message: "This order cannot be returned online. Please contact us." });
-    const order = await Order.findOneAndUpdate({ _id: current._id, status: "delivered", returnRequest: { $exists: false } }, { $set: { returnRequest: { reason: reason.trim(), status: "Requested", requestedAt: new Date() } } }, { returnDocument: "after", runValidators: true });
+    let order;
+    await mongoose.connection.transaction(async (session) => {
+      order = await Order.findOneAndUpdate({ _id: current._id, status: "delivered", returnRequest: { $exists: false } }, { $set: { returnRequest: { reason: reason.trim(), status: "Requested", requestedAt: new Date() } } }, { returnDocument: "after", runValidators: true, session });
+      if (order) await openReturn(order, RETURN_REASONS.includes(req.body.category) ? req.body.category : "other", sanitizeText(reason), req.user, session);
+    });
     if (!order) return res.status(409).json({ success: false, message: "A return was already requested." });
-    await queueEmailSafely(orderEmail(order, "return_requested"));
     return res.json({ success: true, order: customerOrder(order) });
   } catch (error) { logger.error("RETURN REQUEST ERROR", error); return res.status(500).json({ success: false, message: "Unable to request a return." }); }
 }
@@ -253,7 +259,7 @@ export async function requestReturn(req, res) {
 export async function rejectReturn(req, res) {
   try {
     const order = await Order.findOneAndUpdate({ orderId: req.params.orderId, status: "delivered", "returnRequest.status": "Requested" }, { $set: { "returnRequest.status": "Rejected", "returnRequest.resolvedAt": new Date() } }, { returnDocument: "after" });
-    if (order) await queueEmailSafely(orderEmail(order, "return_rejected"));
+    if (order) { await rejectReturnTicket(order.orderId, req.user.email); await queueEmailSafely(orderEmail(order, "return_rejected")); }
     return order ? res.json({ success: true, order: adminOrder(order) }) : res.status(409).json({ success: false, message: "There is no open return request for this order." });
   } catch (error) { logger.error("REJECT RETURN ERROR", error); return res.status(500).json({ success: false, message: "Unable to update the return." }); }
 }
