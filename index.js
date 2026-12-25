@@ -1,4 +1,6 @@
+import { connectionOptions, resolveDatabase } from "./config/database.js";
 import { validateServerConfig } from "./utils/serverConfig.js";
+import { pendingIndexes } from "./utils/indexes.js";
 import express from "express";
 import mongoose from "mongoose";
 import dotenv from "dotenv";
@@ -87,10 +89,6 @@ app.get("/health/ready", async (req, res) => {
 app.use(authenticate);
 app.use(auditTrail);
 
-// =========================
-// DATABASE CONNECTION
-// =========================
-const isRunningTests = process.env.NODE_ENV === "test" || process.env.NODE_ENV === "testing" || process.execArgv.includes("--test") || process.argv.some((a) => a.includes("test"));
 
 // =========================
 // API ROUTES
@@ -137,14 +135,18 @@ app.use(errorHandler);
 // =========================
 export async function startServer() {
   const port = validateServerConfig();
-  await mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 10000 });
-  logger.info("Connected to MongoDB successfully");
+  const database = resolveDatabase();
+  await mongoose.connect(database.uri, connectionOptions(database));
+  logger.info("Connected to MongoDB successfully", { environment: database.name, database: mongoose.connection.name });
+  // Checkout relies on unique indexes, so a database that was not migrated must not go unnoticed.
+  if (!database.local) pendingIndexes().then((missing) => { if (missing.length) logger.error("Database indexes are missing: run npm run db:migrate", null, { missing: missing.map((item) => `${item.collection} ${JSON.stringify(item.key)}`) }); }).catch((error) => logger.error("Index check failed", error));
   // Card orders hold stock while the customer pays; free it when they never do.
   setInterval(() => releaseExpiredCardOrders().catch((error) => logger.error("Releasing unpaid orders failed", error)), 5 * 60000).unref();
   return app.listen(port, () => logger.info(`Server running on port ${port}`));
 }
-if (!isRunningTests) startServer().catch(error => {
-  logger.error("Server startup failed", { reason: error.name });
+// Tests import the app without starting it. Anything else starts, and only ever reaches its own environment's database.
+if (process.env.NODE_ENV !== "test") startServer().catch(error => {
+  logger.error("Server startup failed", error);
   process.exitCode = 1;
   mongoose.disconnect();
 });

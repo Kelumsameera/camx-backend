@@ -10,12 +10,13 @@ Node.js, Express, Mongoose, JWT authentication, Helmet, rate limiting, Nodemaile
 
 ```bash
 npm install
-cp .env.example .env
-# Configure the required values in .env
-npm start
+cp .env.example .env      # development needs no database address
+npm run db:local          # local MongoDB replica set (or: docker compose up -d)
+npm run db:seed           # invented sample data
+npm run dev
 ```
 
-The server uses `PORT` from the environment, defaulting to **5000**. The `start` script now runs `node index.js`; use `npm run dev` for the `nodemon` development watcher. Confirm the host's existing start command before deploying.
+`npm run dev` and `npm test` refuse every remote database. Production runs `npm start` with `NODE_ENV=production`. See [docs/DATABASE.md](docs/DATABASE.md) for environments, migrations, backup and restore.
 
 The API base URL for local development is typically `http://localhost:5000/api`.
 
@@ -50,15 +51,14 @@ Admin `PUT /api/orders/:orderId` with status `cancelled` cancels unpaid/unfulfil
 
 ## Tests
 
-The tests need a local MongoDB replica set and only ever run against `localhost`:
+The tests need a local MongoDB replica set and stop immediately when `TEST_MONGO_URI` is missing, remote or not a test database. Each test file uses its own database.
 
 ```bash
-mongod --dbpath <empty folder> --port 27099 --replSet camxtest
-mongosh --port 27099 --eval "rs.initiate()"     # first time only
-TEST_MONGO_URI="mongodb://127.0.0.1:27099/camx_test?replicaSet=camxtest" npm test
+npm run db:local          # in another terminal
+npm test                  # or: npm test auth
 ```
 
-Without `TEST_MONGO_URI` the suite is skipped locally and fails on CI. Feature status, deployment and rollback are described in the frontend repository under `docs/`.
+Feature status, deployment and rollback are described in the frontend repository under `docs/`.
 
 ## Bank Transfer verification
 
