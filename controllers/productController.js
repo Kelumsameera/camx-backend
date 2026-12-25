@@ -3,7 +3,7 @@ import Product from "../models/Product.js";
 import Order from "../models/Order.js";
 import Category from "../models/Category.js";
 import { isAdmin } from "../middleware/auth.js";
-import { sanitizeHtml, sanitizeText } from "../utils/xssSanitizer.js";
+import { sanitizeHtml, sanitizeText, sanitizeSpecifications } from "../utils/xssSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
 import logger from "../utils/logger.js";
 
@@ -37,14 +37,7 @@ async function formatProduct(body, index = 0) {
   const stockValue = Math.max(0, parseInt(body.stock ?? body.inventory ?? 0, 10) || 0);
 
   // Specifications sanitization (CAMX-019)
-  const specifications = {};
-  if (body.specifications && typeof body.specifications === "object") {
-    for (const [key, val] of Object.entries(body.specifications)) {
-      if (typeof key === "string" && typeof val === "string") {
-        specifications[sanitizeText(key)] = sanitizeText(val);
-      }
-    }
-  }
+  const specifications = sanitizeSpecifications(body.specifications);
 
   return {
     productId: body.productId || generatedSKU,
@@ -101,8 +94,12 @@ export async function getAllProducts(req, res) {
       filter.category = req.query.category;
     }
 
-    const products = await Product.find(filter).populate("category", "name slug").sort({ createdAt: -1 }).skip(skip).limit(limit);
+    const products = await Product.find(filter).populate("category", "name slug").sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit);
 
+    if (req.query.paginated === "true") {
+      const total = await Product.countDocuments(filter);
+      return res.json({ products, page, limit, total, totalPages: Math.ceil(total / limit) });
+    }
     return res.status(200).json(products);
   } catch (error) {
     logger.error("Error fetching products", error);
@@ -172,13 +169,7 @@ export async function updateProduct(req, res) {
     }
 
     if (req.body.specifications && typeof req.body.specifications === "object") {
-      const specs = {};
-      for (const [k, v] of Object.entries(req.body.specifications)) {
-        if (typeof k === "string" && typeof v === "string") {
-          specs[sanitizeText(k)] = sanitizeText(v);
-        }
-      }
-      updateDTO.specifications = specs;
+      updateDTO.specifications = sanitizeSpecifications(req.body.specifications);
     }
 
     if (req.body.shippingOptions && typeof req.body.shippingOptions === "object") {
@@ -262,6 +253,7 @@ export async function bulkAddProducts(req, res) {
 export async function getTopSellingProducts(req, res) {
   try {
     const topProducts = await Order.aggregate([
+      { $match: { paymentStatus: "Paid", status: { $ne: "cancelled" } } },
       { $unwind: "$items" },
       {
         $group: {

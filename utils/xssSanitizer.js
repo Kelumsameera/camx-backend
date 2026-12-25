@@ -55,3 +55,27 @@ export function sanitizeObjectStrings(obj) {
 }
 
 export default { sanitizeHtml, sanitizeText, sanitizeObjectStrings };
+
+const specificationXSS = new xss.FilterXSS({
+  ...xssOptions,
+  whiteList: { ...xssOptions.whiteList, table: [], thead: [], tbody: [], tfoot: [], tr: [], th: ["colspan", "rowspan"], td: ["colspan", "rowspan"], caption: [], h2: [], h3: [], h4: [], div: [], img: ["src", "alt", "width", "height"] },
+});
+export function sanitizeSpecifications(input) {
+  const result = {};
+  if (!input || typeof input !== "object" || Array.isArray(input)) return result;
+  for (const [key, value] of Object.entries(input)) {
+    if (typeof value !== "string" || ["__proto__", "constructor", "prototype"].includes(key)) continue;
+    const safeKey = sanitizeText(key);
+    if (safeKey === "featureData") {
+      try {
+        const features = JSON.parse(value);
+        if (Array.isArray(features)) {
+          result.featureData = JSON.stringify(features.filter(item => item && typeof item.title === "string" && typeof item.value === "string").map(item => ({ title: sanitizeText(item.title), value: sanitizeText(item.value), ...(typeof item.image === "string" && /^https?:\/\//i.test(item.image) ? { image: item.image } : {}) })));
+          continue;
+        }
+      } catch { /* HTML imports are sanitized below. */ }
+      result.featureData = specificationXSS.process(value).trim();
+    } else result[safeKey] = sanitizeText(value);
+  }
+  return result;
+}

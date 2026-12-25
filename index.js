@@ -1,3 +1,4 @@
+import { validateServerConfig } from "./utils/serverConfig.js";
 import express from "express";
 import mongoose from "mongoose";
 import dotenv from "dotenv";
@@ -23,6 +24,7 @@ import paymentRoutes from "./routes/paymentRoutes.js";
 dotenv.config();
 
 const app = express();
+if (process.env.TRUST_PROXY_HOPS && /^\d+$/.test(process.env.TRUST_PROXY_HOPS)) app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS));
 
 // =========================
 // SECURITY HEADERS (CAMX-020)
@@ -36,11 +38,11 @@ app.use(
 // =========================
 // CORS CONFIGURATION (CAMX-020)
 // =========================
-const defaultAllowedOrigins = ["http://localhost:3000", "https://camxfrontend.vercel.app", "https://camx.lk", "https://admin.camx.lk", "https://www.camx.lk"];
+const defaultAllowedOrigins = ["http://localhost:3000", "http://127.0.0.1:3000", "https://camxfrontend.vercel.app", "https://camx.lk", "https://admin.camx.lk", "https://www.camx.lk"];
 
 const envAllowedOrigins = process.env.CORS_ALLOWED_ORIGINS ? process.env.CORS_ALLOWED_ORIGINS.split(",").map((origin) => origin.trim()) : [];
 
-const allowedOrigins = Array.from(new Set([...defaultAllowedOrigins, ...envAllowedOrigins]));
+const allowedOrigins = Array.from(new Set([...(process.env.NODE_ENV === "production" ? [] : defaultAllowedOrigins), ...envAllowedOrigins]));
 
 app.use(
   cors({
@@ -53,7 +55,7 @@ app.use(
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Request-Id"],
+    allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Checkout-Session", "X-Request-Id"],
   }),
 );
 
@@ -71,23 +73,20 @@ app.use(generalLimiter);
 // =========================
 // AUTHENTICATION MIDDLEWARE
 // =========================
+app.get("/health/live", (req, res) => res.json({ success: true }));
+app.get("/health/ready", async (req, res) => {
+  try {
+    if (mongoose.connection.readyState !== 1) return res.status(503).json({ success: false });
+    await mongoose.connection.db.admin().ping();
+    return res.json({ success: true });
+  } catch { return res.status(503).json({ success: false }); }
+});
 app.use(authenticate);
 
 // =========================
 // DATABASE CONNECTION
 // =========================
 const isRunningTests = process.env.NODE_ENV === "test" || process.env.NODE_ENV === "testing" || process.execArgv.includes("--test") || process.argv.some((a) => a.includes("test"));
-
-if (!isRunningTests && process.env.MONGO_URI) {
-  mongoose
-    .connect(process.env.MONGO_URI)
-    .then(() => {
-      logger.info("Connected to MongoDB successfully");
-    })
-    .catch((error) => {
-      logger.error("MongoDB Connection Error", error);
-    });
-}
 
 // =========================
 // API ROUTES
@@ -128,12 +127,16 @@ app.use(errorHandler);
 // =========================
 // SERVER START
 // =========================
-const port = process.env.PORT || 5000;
-
-if (!isRunningTests) {
-  app.listen(port, () => {
-    logger.info(`Server running on port ${port}`);
-  });
+export async function startServer() {
+  const port = validateServerConfig();
+  await mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 10000 });
+  logger.info("Connected to MongoDB successfully");
+  return app.listen(port, () => logger.info(`Server running on port ${port}`));
 }
+if (!isRunningTests) startServer().catch(error => {
+  logger.error("Server startup failed", { reason: error.name });
+  process.exitCode = 1;
+  mongoose.disconnect();
+});
 
 export default app;

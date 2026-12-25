@@ -51,6 +51,12 @@ const orderSchema = new mongoose.Schema(
       sparse: true,
       index: true,
     },
+    idempotencyScope: { type: String },
+    requestFingerprint: { type: String },
+    cancelledBy: { type: String },
+    cancelledAt: { type: Date },
+    paidAt: { type: Date },
+    paymentAudit: [{ actorEmail: String, reason: String, verifiedAmount: Number, at: Date }],
 
     // USER (Online Orders)
     userEmail: {
@@ -95,7 +101,7 @@ const orderSchema = new mongoose.Schema(
 
     paymentMethod: {
       type: String,
-      enum: ["COD", "BankTransfer", "CASH", "CARD", "ONLINE"],
+      enum: ["COD", "BANK_TRANSFER", "BankTransfer", "CASH", "CARD", "ONLINE"],
       default: "COD",
     },
 
@@ -107,6 +113,18 @@ const orderSchema = new mongoose.Schema(
     },
 
     // PayHere gateway metadata
+    bankTransfer: {
+      type: new mongoose.Schema({
+        transferReference: { type: String, required: true },
+        transferDate: { type: String, required: true },
+        transferredAmount: { type: Number, required: true, min: 0 },
+        proofName: { type: String, default: null },
+        verificationStatus: { type: String, enum: ["Pending", "Approved", "Rejected"], default: "Pending" },
+        bankAccount: { bankName: String, accountName: String, accountNumber: String, branch: String },
+        audit: [{ actorEmail: String, action: { type: String, enum: ["Approved", "Rejected"] }, reason: String, verifiedAmount: Number, at: { type: Date, default: Date.now } }],
+      }, { _id: false }),
+      default: undefined,
+    },
     payhere: {
       paymentId: { type: String, default: null },
       method: { type: String, default: null },
@@ -166,6 +184,7 @@ const orderSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    discountPercent: { type: Number, min: 0, max: 100, default: 0 },
   },
   {
     timestamps: true,
@@ -176,6 +195,8 @@ const orderSchema = new mongoose.Schema(
 orderSchema.index({ userEmail: 1, createdAt: -1 });
 orderSchema.index({ createdAt: -1 });
 orderSchema.index({ status: 1, createdAt: -1 });
+orderSchema.index({ idempotencyScope: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyScope: { $type: "string" }, idempotencyKey: { $type: "string" } } });
+orderSchema.index({ "bankTransfer.transferReference": 1 }, { unique: true, partialFilterExpression: { "bankTransfer.transferReference": { $type: "string" } } });
 
 const Order = mongoose.models.Order || mongoose.model("Order", orderSchema);
 

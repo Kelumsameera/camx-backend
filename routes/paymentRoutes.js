@@ -1,11 +1,10 @@
 import express from "express";
-import { generateHash, handleNotify, getPaymentStatus } from "../controllers/paymentController.js";
-import { checkoutLimiter } from "../middleware/rateLimiter.js";
 
 const paymentRouter = express.Router();
 
-paymentRouter.post("/payhere/hash", checkoutLimiter, generateHash);
-paymentRouter.post("/payhere/notify", handleNotify);
-paymentRouter.get("/payhere/status/:orderId", getPaymentStatus);
+// Deferred gateway policy: credentials must never implicitly enable these routes.
+paymentRouter.use("/payhere", (req, res) => {
+  res.status(410).json({ success: false, message: "PayHere payments are disabled." });
+});
 
 export default paymentRouter;

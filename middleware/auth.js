@@ -27,50 +27,20 @@ export async function authenticate(req, res, next) {
       return res.status(500).json({ success: false, message: "Server configuration error" });
     }
 
-    jwt.verify(token, secretKey, async (err, decoded) => {
-      if (err) {
-        return res.status(401).json({
-          success: false,
-          message: "Invalid or expired token",
-        });
-      }
-
-      let dbUser = null;
-      // When connected to database, verify active status and ensure user is not blocked
-      if (mongoose.connection.readyState === 1) {
-        dbUser = await User.findOne({ email: decoded.email }).select("-password");
-        if (!dbUser) {
-          return res.status(401).json({
-            success: false,
-            message: "User account not found",
-          });
-        }
-
-        if (dbUser.isBlocked) {
-          return res.status(403).json({
-            success: false,
-            message: "Account is blocked. Contact admin.",
-          });
-        }
-      }
-
-      req.user = {
-        _id: dbUser?._id || decoded.id || decoded._id,
-        id: dbUser?._id || decoded.id || decoded._id,
-        email: dbUser?.email || decoded.email,
-        firstName: dbUser?.firstName || decoded.firstName,
-        lastName: dbUser?.lastName || decoded.lastName,
-        role: dbUser?.role || decoded.role || "customer",
-        isEmailVerified: dbUser?.isEmailVerified ?? decoded.isEmailVerified ?? true,
-        isBlocked: dbUser?.isBlocked ?? false,
-        image: dbUser?.image || decoded.image || "default-profile-picture.jpg",
-      };
-
-      next();
-    });
+    let decoded;
+    try { decoded = jwt.verify(token, secretKey, { algorithms: ["HS256"] }); }
+    catch { return res.status(401).json({ success: false, message: "Invalid or expired token" }); }
+    if (typeof decoded !== "object" || typeof decoded.email !== "string") return res.status(401).json({ message: "Invalid token identity" });
+    if (mongoose.connection.readyState !== 1) return res.status(503).json({ success: false, message: "Authentication temporarily unavailable" });
+    const dbUser = await User.findOne({ email: decoded.email.toLowerCase() }).select("-password");
+    if (!dbUser) return res.status(401).json({ message: "User account not found" });
+    if (dbUser.isBlocked) return res.status(403).json({ message: "Account is blocked. Contact admin." });
+    if ((decoded.tokenVersion ?? 0) !== (dbUser.tokenVersion ?? 0)) return res.status(401).json({ message: "Session expired. Please log in again." });
+    req.user = { _id: dbUser._id, id: dbUser._id, email: dbUser.email, firstName: dbUser.firstName, lastName: dbUser.lastName, role: dbUser.role, isEmailVerified: dbUser.isEmailVerified, isBlocked: dbUser.isBlocked, image: dbUser.image };
+    return next();
   } catch (error) {
     logger.error("Authentication middleware error", error);
-    return res.status(500).json({ success: false, message: "Authentication failure" });
+    return res.status(503).json({ success: false, message: "Authentication temporarily unavailable" });
   }
 }
 

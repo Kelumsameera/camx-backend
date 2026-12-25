@@ -25,6 +25,7 @@ const userSchema = new mongoose.Schema(
       required: true,
       select: false, // Prevents password hash leakage in normal queries
     },
+    tokenVersion: { type: Number, default: 0 },
     role: {
       type: String,
       enum: ["customer", "admin", "user"],

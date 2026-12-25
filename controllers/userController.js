@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import mongoose from "mongoose";
 import User from "../models/User.js";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
@@ -143,6 +145,7 @@ export async function loginUser(req, res) {
     }
 
     const payload = {
+      tokenVersion: user.tokenVersion ?? 0,
       id: user._id,
       email: user.email,
       firstName: user.firstName,
@@ -220,7 +223,7 @@ export async function googleLogin(req, res) {
 
     // If user doesn't exist, create customer
     if (!user) {
-      const randomPassword = `google-auth-${Date.now()}-${Math.random()}`;
+      const randomPassword = crypto.randomBytes(32).toString("hex");
       const hashedPassword = await bcrypt.hash(randomPassword, 10);
 
       user = new User({
@@ -245,6 +248,7 @@ export async function googleLogin(req, res) {
     }
 
     const payload = {
+      tokenVersion: user.tokenVersion ?? 0,
       id: user._id,
       email: user.email,
       firstName: user.firstName,
@@ -289,16 +293,10 @@ export async function sendOtp(req, res) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
-    // Clear existing OTPs for this email
-    await Otp.deleteMany({ email });
-
-    // Generate random 6-digit OTP
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
-    const newOtp = new Otp({
-      email,
-      otp: otpCode,
-    });
-    await newOtp.save();
+    if (!process.env.EMAIL || !process.env.GMAIL_APP_PASSWORD) return res.status(503).json({ message: "Password reset email is unavailable." });
+    const otpCode = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = crypto.createHmac("sha256", process.env.SECRET_KEY).update(`${email}:${otpCode}`).digest("hex");
+    const newOtp = await Otp.findOneAndUpdate({ email }, { $set: { otp: otpHash, attempts: 0, createdAt: new Date() } }, { upsert: true, returnDocument: "after", timestamps: false, overwriteImmutable: true });
 
     const message = {
       from: process.env.EMAIL,
@@ -307,14 +305,9 @@ export async function sendOtp(req, res) {
       text: `Your OTP verification code is: ${otpCode}. This code will expire in 10 minutes.`,
     };
 
-    transporter.sendMail(message, (err, info) => {
-      if (err) {
-        logger.error("Error sending OTP email", err);
-        return res.status(500).json({ success: false, message: "Failed to send OTP" });
-      }
-      logger.info("OTP email sent successfully", { email });
-      return res.status(200).json({ success: true, message: "OTP sent successfully" });
-    });
+    try { await transporter.sendMail(message); }
+    catch (error) { await Otp.deleteOne({ _id: newOtp._id }); throw error; }
+    return res.status(200).json({ success: true, message: "OTP sent successfully" });
   } catch (error) {
     logger.error("Error in sendOtp", error);
     return res.status(500).json({ success: false, message: "Internal server error" });
@@ -336,24 +329,30 @@ export async function validateOTPAndUpdatePassword(req, res) {
       return res.status(400).json({ success: false, message: "New password must be at least 6 characters long." });
     }
 
+    if (!isValidEmail(email) || typeof otp !== "string" || !/^\d{6}$/.test(otp.trim()) || newPassword.length > 200) return res.status(400).json({ message: "Invalid reset details." });
     const normalizedEmail = email.trim().toLowerCase();
-
-    const otpRecord = await Otp.findOne({ email: normalizedEmail, otp: otp.trim() });
-    if (!otpRecord) {
-      return res.status(400).json({ success: false, message: "Invalid or expired OTP" });
-    }
-
+    const otpHash = crypto.createHmac("sha256", process.env.SECRET_KEY).update(`${normalizedEmail}:${otp.trim()}`).digest("hex");
+    const cutoff = new Date(Date.now() - 600000);
+    // Every valid-shaped attempt consumes one of the five account attempts.
+    const attempt = await Otp.findOneAndUpdate({ email: normalizedEmail, createdAt: { $gt: cutoff }, attempts: { $lt: 5 } }, { $inc: { attempts: 1 } }, { returnDocument: "after" }).select("+otp");
+    if (!attempt || attempt.otp !== otpHash) return res.status(400).json({ message: "Invalid or expired OTP" });
     const hashedPassword = await bcrypt.hash(newPassword, 10);
-    await User.updateOne({ email: normalizedEmail }, { $set: { password: hashedPassword, isEmailVerified: true } });
-
-    await Otp.deleteMany({ email: normalizedEmail });
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        const consumed = await Otp.findOneAndDelete({ _id: attempt._id, otp: otpHash, createdAt: { $gt: new Date(Date.now() - 600000) } }, { session });
+        if (!consumed) { const error = new Error("Invalid or expired OTP"); error.statusCode = 400; throw error; }
+        const changed = await User.updateOne({ email: normalizedEmail }, { $set: { password: hashedPassword, isEmailVerified: true }, $inc: { tokenVersion: 1 } }, { session });
+        if (changed.matchedCount !== 1) throw new Error("Reset account unavailable");
+      });
+    } finally { await session.endSession(); }
 
     logger.info("Password reset successful", { email: normalizedEmail });
 
     return res.status(200).json({ success: true, message: "Password updated successfully" });
   } catch (error) {
     logger.error("Error in validateOTPAndUpdatePassword", error);
-    return res.status(500).json({ success: false, message: "Internal server error" });
+    return res.status(error.statusCode || 500).json({ success: false, message: "Internal server error" });
   }
 }
 
@@ -372,9 +371,10 @@ export async function getAllUsers(req, res) {
     const { page, limit, skip } = parsePagination(req, 20, 100);
 
     // Password hashes are automatically excluded via select: false on schema
-    const users = await User.find().sort({ createdAt: -1 }).skip(skip).limit(limit);
+    const users = await User.find().sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit);
     const totalUsers = await User.countDocuments();
 
+    if (req.query.paginated === "true") return res.json({ users, page, limit, total: totalUsers, totalPages: Math.ceil(totalUsers / limit) });
     return res.status(200).json(users);
   } catch (error) {
     logger.error("Error fetching users", error);

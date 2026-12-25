@@ -37,7 +37,7 @@ export async function createReview(req, res) {
     }
 
     const numericRating = Number(rating);
-    if (isNaN(numericRating) || numericRating < 1 || numericRating > 5) {
+    if (!Number.isInteger(numericRating) || numericRating < 1 || numericRating > 5) {
       return res.status(400).json({
         success: false,
         message: "Rating must be an integer between 1 and 5",
@@ -73,7 +73,8 @@ export async function createReview(req, res) {
       const paidOrder = await Order.findOne({
         userEmail: req.user.email.toLowerCase(),
         "items.productId": product.productId,
-        status: { $in: ["paid", "COMPLETED", "fulfilled"] },
+        paymentStatus: "Paid",
+        status: { $ne: "cancelled" },
       });
       if (paidOrder) {
         isVerifiedPurchase = true;
