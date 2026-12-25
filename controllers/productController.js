@@ -178,7 +178,7 @@ async function catalogueFilter(query, admin) {
   if (category) filter.category = { $in: await categoryBranch(category) };
   // Every word must match somewhere, so "ezviz 3mp" finds "EZVIZ H6C Pro 3MP".
   const words = queryText(query.q).split(/\s+/).filter(Boolean).slice(0, 6);
-  if (words.length) filter.$and = words.map((word) => { const pattern = new RegExp(escapeRegex(word), "i"); return { $or: [{ name: pattern }, { altName: pattern }, { brand: pattern }, { sku: pattern }, { tags: pattern }, { "variants.sku": pattern }] }; });
+  if (words.length) filter.$and = words.map((word) => { const pattern = new RegExp(escapeRegex(word), "i"); return { $or: [{ name: pattern }, { altName: pattern }, { brand: pattern }, { sku: pattern }, { barcode: pattern }, { tags: pattern }, { "variants.sku": pattern }] }; });
   const brands = queryText(query.brand).split(",").map((brand) => brand.trim()).filter(Boolean);
   if (brands.length) filter.brand = { $in: brands };
   const price = {};
