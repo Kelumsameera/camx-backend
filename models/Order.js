@@ -27,6 +27,7 @@ const orderItemSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
+    restockedQuantity: { type: Number, default: 0, min: 0 },
     image: {
       type: String,
       default: "",
@@ -178,6 +179,8 @@ const orderSchema = new mongoose.Schema(
     trackingNumber: { type: String, default: "", trim: true, maxlength: 100 },
     couponCode: { type: String, default: null },
     refundedAt: { type: Date },
+    refundReserved: { type: Number, default: 0, min: 0 }, // Requested, approved and completed refunds together.
+    refundedAmount: { type: Number, default: 0, min: 0 },
     returnRequest: {
       type: new mongoose.Schema({ reason: { type: String, maxlength: 500 }, status: { type: String, enum: ["Requested", "Approved", "Rejected"], default: "Requested" }, requestedAt: { type: Date, default: Date.now }, resolvedAt: Date }, { _id: false }),
       default: undefined,

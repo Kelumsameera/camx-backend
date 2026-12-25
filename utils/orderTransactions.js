@@ -8,6 +8,7 @@ import InventoryLog from "../models/InventoryLog.js";
 import { notifyLowStock, notifyOrder } from "./mailer.js";
 import { shippingConfig } from "./shipping.js";
 import Coupon from "../models/Coupon.js";
+import PaymentTransaction from "../models/PaymentTransaction.js";
 import { allowedTransitions } from "./orderStatus.js";
 import { calculateFinancials, cents, discountPercentage } from "./orderFinancials.js";
 
@@ -146,6 +147,7 @@ export async function createOrderTransaction(checkout) {
       await order.save({ session });
       await InventoryLog.insertMany(movements.map((entry) => ({ ...entry, orderId: order.orderId })), { session });
       if (!checkout.isPOS) await notifyOrder(order, session);
+      else await PaymentTransaction.create([{ orderId: order.orderId, provider: "cash", kind: "payment", status: "completed", amount: order.total, actorEmail: checkout.userEmail, eventKey: `cash:${order.orderId}` }], { session });
       result = { order, replayed: false };
       lowStock = crossed;
     }, transactionOptions);
@@ -163,18 +165,43 @@ export async function createOrderTransaction(checkout) {
   } finally { await session.endSession(); }
 }
 
-async function restoreInventory(order, session, reason, actorEmail) {
-  for (const item of order.items) {
-    if (!Number.isSafeInteger(item.quantity) || item.quantity <= 0) throw new OrderError(409, "Invalid historical order inventory; reconciliation required.");
+// Puts sold units back. `lines` limits it to some of them; each unit can only come back once.
+export async function restockItems(order, lines, session, actorEmail, reason = "refunded") {
+  // Orders restocked before quantities were tracked only carry the flag.
+  if (order.stockRestored && lines.length) throw new OrderError(409, "Those items were already returned to stock.");
+  for (const line of lines) {
+    const item = order.items.find((entry) => entry.productId === line.productId && (entry.variantSku || "") === (line.variantSku || ""));
+    if (!item || !Number.isSafeInteger(line.quantity) || line.quantity <= 0 || line.quantity > item.quantity - (item.restockedQuantity || 0)) throw new OrderError(409, "Those items were already returned to stock.");
     const update = await Product.updateOne({ productId: item.productId }, [{ $set: {
       isAvailable: { $cond: [{ $lte: ["$stock", 0] }, true, "$isAvailable"] },
-      stock: { $add: ["$stock", item.quantity] },
-      ...(item.variantSku ? { variants: { $map: { input: "$variants", as: "variant", in: { $cond: [{ $eq: ["$$variant.sku", item.variantSku] }, { $mergeObjects: ["$$variant", { stock: { $add: ["$$variant.stock", item.quantity] } }] }, "$$variant"] } } } } : {}),
+      stock: { $add: ["$stock", line.quantity] },
+      ...(item.variantSku ? { variants: { $map: { input: "$variants", as: "variant", in: { $cond: [{ $eq: ["$$variant.sku", item.variantSku] }, { $mergeObjects: ["$$variant", { stock: { $add: ["$$variant.stock", line.quantity] } }] }, "$$variant"] } } } } : {}),
     } }], { session, updatePipeline: true });
-    await InventoryLog.create([{ productId: item.productId, productName: item.name, variantSku: item.variantSku || "", change: item.quantity, reason, orderId: order.orderId, actorEmail }], { session });
     if (update.matchedCount !== 1) throw new OrderError(409, "An order product no longer exists. Inventory reconciliation is required.");
+    await InventoryLog.create([{ productId: item.productId, productName: item.name, variantSku: item.variantSku || "", change: line.quantity, reason, orderId: order.orderId, actorEmail }], { session });
+    item.restockedQuantity = (item.restockedQuantity || 0) + line.quantity;
   }
-  order.stockRestored = true;
+  order.stockRestored = order.items.every((item) => (item.restockedQuantity || 0) >= item.quantity);
+}
+const restoreInventory = (order, session, reason, actorEmail) => restockItems(order, order.items.map((item) => ({ productId: item.productId, variantSku: item.variantSku, quantity: item.quantity - (item.restockedQuantity || 0) })).filter((line) => line.quantity > 0), session, actorEmail, reason);
+
+// Takes stock and the coupon again for an order that timed out. Returns false, changing nothing, if anything is sold out.
+export async function reserveAgain(order, session) {
+  if (!order.stockRestored) return false;
+  for (const item of order.items) {
+    const product = await Product.findOne({ productId: item.productId }).session(session);
+    const source = item.variantSku ? product?.variants.find((variant) => variant.sku === item.variantSku) : product;
+    if (!source || source.stock < item.quantity) return false;
+  }
+  for (const item of order.items) {
+    const product = await Product.findOneAndUpdate({ productId: item.productId, ...(item.variantSku ? { "variants.sku": item.variantSku } : {}) }, { $inc: { stock: -item.quantity, ...(item.variantSku ? { "variants.$.stock": -item.quantity } : {}) } }, { session, returnDocument: "after" });
+    if (product.stock === 0) await Product.updateOne({ productId: item.productId }, { $set: { isAvailable: false } }, { session });
+    await InventoryLog.create([{ productId: item.productId, productName: item.name, variantSku: item.variantSku || "", change: -item.quantity, reason: "order", orderId: order.orderId, actorEmail: "system" }], { session });
+    item.restockedQuantity = 0;
+  }
+  if (order.couponCode) await Coupon.updateOne({ code: order.couponCode }, { $inc: { usedCount: 1 } }, { session });
+  Object.assign(order, { stockRestored: false, cancelledBy: undefined, cancelledAt: undefined });
+  return true;
 }
 
 async function inOrderTransaction(filter, work) {
@@ -211,18 +238,6 @@ export async function cancelOrderTransaction(orderId, actorEmail, { userEmail, n
   });
 }
 
-// Records a refund made outside this system. It does not move any money.
-export async function refundOrderTransaction(orderId, actorEmail, { note, restock }) {
-  return inOrderTransaction({ orderId }, async (order, session) => {
-    if (!allowedTransitions(order).includes("refunded")) throw new OrderError(409, "Only paid orders can be refunded.");
-    if (restock && !order.stockRestored) await restoreInventory(order, session, "refunded", actorEmail);
-    order.status = "refunded";
-    order.paymentStatus = "Refunded";
-    order.refundedAt = new Date();
-    order.statusHistory.push({ status: "refunded", actorEmail, note });
-  });
-}
-
 export async function returnOrderTransaction(orderId, actorEmail, { note, restock }) {
   return inOrderTransaction({ orderId }, async (order, session) => {
     if (!allowedTransitions(order).includes("returned")) throw new OrderError(409, "Only delivered orders can be returned.");
@@ -239,10 +254,4 @@ export async function releaseUnpaidOrder(orderId, note) {
   if (!order) return null;
   try { return await cancelOrderTransaction(orderId, "system", { note, onlyUnpaidCard: true }); }
   catch (error) { if (error.statusCode === 409) return null; throw error; }
-}
-
-export async function releaseExpiredCardOrders(maxAgeMinutes = 60) {
-  const stale = await Order.find({ paymentMethod: "CARD", status: "pending", paymentStatus: "Pending", createdAt: { $lt: new Date(Date.now() - maxAgeMinutes * 60000) } }).select("orderId").limit(100);
-  for (const { orderId } of stale) await releaseUnpaidOrder(orderId, "Payment not completed in time");
-  return stale.length;
 }

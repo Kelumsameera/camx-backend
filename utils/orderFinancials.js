@@ -34,5 +34,7 @@ export function calculateFinancials(products, { isPOS = false, district = "Colom
   return { subtotal: subtotalCents / 100, discountGiven: discountCents / 100, discountPercent: percentage, shipping: shippingCents / 100, total: totalCents / 100 };
 }
 
+// What the shop kept: partial refunds are taken off.
+export const netTotal = { $subtract: ["$total", { $ifNull: ["$refundedAmount", 0] }] };
 export const paidOrderFilter = { paymentStatus: "Paid", status: { $ne: "cancelled" } };
 export const paidOrderExpression = { $and: [{ $eq: ["$paymentStatus", "Paid"] }, { $ne: ["$status", "cancelled"] }] };

@@ -23,6 +23,7 @@ export const TEMPLATES = {
   return_requested: order("Return requested", "Return request for {{orderId}}", "We received your return request", "We will check your request and reply soon. Please keep the items and packaging until then."),
   return_rejected: order("Return not accepted", "Your return request for {{orderId}}", "We could not accept this return", "We looked at your return request and could not accept it. Reply to this email if you have questions."),
   order_refunded: order("Refund completed", "Refund for order {{orderId}}", "Your refund was made", "We refunded LKR {{refundAmount}}. Depending on your bank it can take several days to appear."),
+  payment_attention: { group: "Staff", label: "Payment needs a refund", subject: "A payment needs your attention: {{orderId}}", heading: "Refund needed", body: "PayHere payment {{payment}} arrived for order {{orderId}}, which could not accept it any more.\n\nOpen Payments in the admin area and refund it." },
   low_stock: { group: "Staff", label: "Low stock alert", subject: "Low stock on CAMX.lk", heading: "Low stock", body: "These products are running out:\n\n{{list}}" },
   email_test: { group: "Staff", label: "Test message", subject: "CAMX.lk test email", heading: "Email works", body: "This is a test message sent from the CAMX.lk admin on {{time}}." },
 };

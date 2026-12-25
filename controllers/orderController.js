@@ -1,3 +1,5 @@
+import mongoose from "mongoose";
+import { recordPayment } from "../utils/settlement.js";
 import Order from "../models/Order.js";
 import Product from "../models/Product.js";
 import User from "../models/User.js";
@@ -6,15 +8,15 @@ import logger from "../utils/logger.js";
 import { generateCsv } from "../utils/csvSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
 import { getBankAccount, parseTransferDetails } from "../utils/bankTransfer.js";
-import { prepareCheckout, createOrderTransaction, cancelOrderTransaction, refundOrderTransaction, returnOrderTransaction, normalizeItems, resolveLine } from "../utils/orderTransactions.js";
+import { prepareCheckout, createOrderTransaction, cancelOrderTransaction, returnOrderTransaction, normalizeItems, resolveLine } from "../utils/orderTransactions.js";
 
 import { allowedTransitions, TARGET_STATUSES } from "../utils/orderStatus.js";
 import { normalizeCouponCode, resolveCoupon } from "../utils/coupons.js";
 import { payhereConfig } from "../utils/payhere.js";
 import { shippingConfig } from "../utils/shipping.js";
 import { notifyOrder, orderEmail } from "../utils/mailer.js";
-import { queueEmailSafely } from "../utils/emailQueue.js";
-import { calculateFinancials, paidOrderFilter, paidOrderExpression, cents } from "../utils/orderFinancials.js";
+import { queueEmail, queueEmailSafely } from "../utils/emailQueue.js";
+import { calculateFinancials, netTotal, paidOrderFilter, paidOrderExpression, cents } from "../utils/orderFinancials.js";
 
 const RETURN_WINDOW_DAYS = Number(process.env.RETURN_WINDOW_DAYS) || 7;
 const returnRequestOf = (order) => order.returnRequest;
@@ -157,7 +159,7 @@ export async function getSalesAnalytics(req, res) {
         $group: {
           _id: null,
           totalOrders: { $sum: 1 },
-          totalRevenue: { $sum: { $cond: [paidOrderExpression, "$total", 0] } },
+          totalRevenue: { $sum: { $cond: [paidOrderExpression, netTotal, 0] } },
           totalProductsSold: { $sum: { $cond: [paidOrderExpression, { $sum: "$items.quantity" }, 0] } },
         },
       },
@@ -214,10 +216,7 @@ export async function updateOrderStatus(req, res) {
     let order;
     if (status === "cancelled") order = await cancelOrderTransaction(orderId, req.user.email);
     else if (status === "returned") order = await returnOrderTransaction(orderId, req.user.email, { note: note.trim(), restock: restock === true });
-    else if (status === "refunded") {
-      if (note.trim().length < 3) return res.status(400).json({ success: false, message: "Add a refund note (at least 3 characters)." });
-      order = await refundOrderTransaction(orderId, req.user.email, { note: note.trim(), restock: restock === true });
-    } else {
+    else {
       const current = await Order.findOne({ orderId });
       if (!current) return res.status(404).json({ success: false, message: "Order not found." });
       if (!allowedTransitions(current).includes(status)) {
@@ -232,7 +231,7 @@ export async function updateOrderStatus(req, res) {
       if (!order) return res.status(409).json({ success: false, message: "This order was just changed by someone else. Refresh and try again." });
     }
     logger.info("Order status updated", { orderId, status });
-    if (!["cancelled", "returned", "refunded"].includes(status)) await notifyOrder(order); // The others queue it inside their transaction.
+    if (!["cancelled", "returned"].includes(status)) await notifyOrder(order); // The others queue it inside their transaction.
     return res.json({ success: true, message: `Order marked as ${status}.`, order: adminOrder(order) });
   } catch (error) {
     logger.error("UPDATE ORDER STATUS ERROR", error);
@@ -307,14 +306,17 @@ export async function verifyBankTransfer(req, res) {
       filter.total = verifiedAmount;
       filter["bankTransfer.transferredAmount"] = verifiedAmount;
     }
-    const order = await Order.findOneAndUpdate(filter, {
+    let order;
+    await mongoose.connection.transaction(async (session) => {
+      order = await Order.findOneAndUpdate(filter, {
       $set: { paymentStatus: decision === "Approved" ? "Paid" : "Failed", "bankTransfer.verificationStatus": decision, ...(decision === "Approved" ? { status: "paid", paidAt: new Date() } : {}) },
       $push: { ...(decision === "Approved" ? { statusHistory: { status: "paid", actorEmail: req.user.email, at: new Date() } } : {}), "bankTransfer.audit": { actorEmail: req.user.email, action: decision, reason: reason.trim(), ...(decision === "Approved" ? { verifiedAmount } : {}), at: new Date() } },
-    }, { returnDocument: "after", runValidators: true });
+      }, { returnDocument: "after", runValidators: true, session });
+      if (order && decision === "Approved") await recordPayment(order, "bank_transfer", { session, actorEmail: req.user.email, providerRef: order.bankTransfer.transferReference, note: reason.trim() });
+      if (order) await queueEmail({ ...orderEmail(order, decision === "Approved" ? "order_paid" : "order_bank_rejected"), session });
+    });
     if (!order) return res.status(409).json({ success: false, message: "Order cannot be verified: check the amount, current payment status and cancellation state. Refresh the order." });
     logger.security("Bank transfer verified", { orderId: order.orderId, actorEmail: req.user.email, decision });
-    if (decision === "Approved") await notifyOrder(order);
-    else await queueEmailSafely(orderEmail(order, "order_bank_rejected"));
     return res.json({ success: true, order: adminOrder(order) });
   } catch (error) {
     logger.error("Bank transfer verification failed", error);
@@ -328,7 +330,7 @@ export async function verifyBankTransfer(req, res) {
 export async function getDashboardStats(req, res) {
   try {
     const totalOrders = await Order.countDocuments();
-    const revenueData = await Order.aggregate([{ $match: paidOrderFilter }, { $group: { _id: null, total: { $sum: "$total" } } }]);
+    const revenueData = await Order.aggregate([{ $match: paidOrderFilter }, { $group: { _id: null, total: { $sum: netTotal } } }]);
     const totalProducts = await Product.countDocuments();
     const totalCustomers = await User.countDocuments({ role: { $in: ["user", "customer"] } });
 
@@ -377,7 +379,7 @@ export async function getComprehensiveAnalytics(req, res) {
               $group: {
                 _id: null,
                 totalOrders: { $sum: 1 },
-                totalRevenue: { $sum: { $cond: [paidOrderExpression, "$total", 0] } },
+                totalRevenue: { $sum: { $cond: [paidOrderExpression, netTotal, 0] } },
                 totalProductsSold: { $sum: { $cond: [paidOrderExpression, { $sum: "$items.quantity" }, 0] } },
               },
             },
@@ -388,7 +390,7 @@ export async function getComprehensiveAnalytics(req, res) {
               $group: {
                 _id: null,
                 dailyOrders: { $sum: 1 },
-                dailyRevenue: { $sum: { $cond: [paidOrderExpression, "$total", 0] } },
+                dailyRevenue: { $sum: { $cond: [paidOrderExpression, netTotal, 0] } },
                 dailyProductsSold: { $sum: { $sum: "$items.quantity" } },
               },
             },
@@ -434,10 +436,10 @@ export async function getComprehensiveAnalytics(req, res) {
       dailyProductsSold: 0,
     };
 
-    const paidDaily = await Order.aggregate([{ $match: paidOrderFilter }, { $set: { settledAt: { $ifNull: ["$paidAt", "$createdAt"] } } }, { $match: { settledAt: { $gte: today, $lt: tomorrow } } }, { $group: { _id: null, revenue: { $sum: "$total" } } }]);
+    const paidDaily = await Order.aggregate([{ $match: paidOrderFilter }, { $set: { settledAt: { $ifNull: ["$paidAt", "$createdAt"] } } }, { $match: { settledAt: { $gte: today, $lt: tomorrow } } }, { $group: { _id: null, revenue: { $sum: netTotal } } }]);
     daily.dailyRevenue = paidDaily[0]?.revenue || 0;
     const firstMonth = new Date(Date.UTC(Number(localDay.slice(0, 4)), Number(localDay.slice(5, 7)) - 6, 1) - 19800000);
-    const monthly = await Order.aggregate([{ $match: paidOrderFilter }, { $set: { settledAt: { $ifNull: ["$paidAt", "$createdAt"] } } }, { $match: { settledAt: { $gte: firstMonth } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$settledAt", timezone: "Asia/Colombo" } }, revenue: { $sum: "$total" } } }]);
+    const monthly = await Order.aggregate([{ $match: paidOrderFilter }, { $set: { settledAt: { $ifNull: ["$paidAt", "$createdAt"] } } }, { $match: { settledAt: { $gte: firstMonth } } }, { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$settledAt", timezone: "Asia/Colombo" } }, revenue: { $sum: netTotal } } }]);
     const growthData = Array.from({ length: 6 }, (_, index) => {
       const month = new Date(Date.UTC(Number(localDay.slice(0, 4)), Number(localDay.slice(5, 7)) - 6 + index, 1)).toISOString().slice(0, 7);
       return { month, revenue: monthly.find(row => row._id === month)?.revenue || 0 };
@@ -458,7 +460,11 @@ export async function collectPayment(req, res) {
     const { verifiedAmount, reason } = req.body;
     cents(verifiedAmount, "Collected amount");
     if (verifiedAmount <= 0 || typeof reason !== "string" || reason.trim().length < 3 || reason.length > 500) return res.status(400).json({ message: "Enter collected cash and a note (3–500 characters)." });
-    const order = await Order.findOneAndUpdate({ orderId: req.params.orderId, paymentMethod: "COD", paymentStatus: "Pending", status: { $in: ["pending", "paid", "confirmed", "processing", "packed", "shipped", "delivered", "fulfilled"] }, stockRestored: { $ne: true }, total: verifiedAmount }, { $set: { paymentStatus: "Paid", paidAt: new Date() }, $push: { paymentAudit: { actorEmail: req.user.email, reason: reason.trim(), verifiedAmount, at: new Date() } } }, { returnDocument: "after", runValidators: true });
+    let order;
+    await mongoose.connection.transaction(async (session) => {
+      order = await Order.findOneAndUpdate({ orderId: req.params.orderId, paymentMethod: "COD", paymentStatus: "Pending", status: { $in: ["pending", "paid", "confirmed", "processing", "packed", "shipped", "delivered", "fulfilled"] }, stockRestored: { $ne: true }, total: verifiedAmount }, { $set: { paymentStatus: "Paid", paidAt: new Date() }, $push: { paymentAudit: { actorEmail: req.user.email, reason: reason.trim(), verifiedAmount, at: new Date() } } }, { returnDocument: "after", runValidators: true, session });
+      if (order) await recordPayment(order, "cod", { session, actorEmail: req.user.email, note: reason.trim() });
+    });
     if (!order) return res.status(409).json({ message: "Check collected amount and current order/payment status. Refresh the order." });
     return res.json({ success: true, order: adminOrder(order) });
   } catch (error) { return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : "Unable to record collected payment." }); }

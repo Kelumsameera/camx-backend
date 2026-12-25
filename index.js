@@ -11,7 +11,7 @@ import helmet from "helmet";
 // MIDDLEWARE & UTILITIES
 import { authenticate } from "./middleware/auth.js";
 import { auditTrail } from "./middleware/auditTrail.js";
-import { releaseExpiredCardOrders } from "./utils/orderTransactions.js";
+import { settleWaitingCardOrders } from "./utils/settlement.js";
 import { generalLimiter, identifyClient } from "./middleware/rateLimiter.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import logger from "./utils/logger.js";
@@ -145,7 +145,7 @@ export async function startServer() {
   if (!database.local) pendingIndexes().then((missing) => { if (missing.length) logger.error("Database indexes are missing: run npm run db:migrate", null, { missing: missing.map((item) => `${item.collection} ${JSON.stringify(item.key)}`) }); }).catch((error) => logger.error("Index check failed", error));
   startEmailWorker();
   // Card orders hold stock while the customer pays; free it when they never do.
-  setInterval(() => releaseExpiredCardOrders().catch((error) => logger.error("Releasing unpaid orders failed", error)), 5 * 60000).unref();
+  setInterval(() => settleWaitingCardOrders().catch((error) => logger.error("Releasing unpaid orders failed", error)), 5 * 60000).unref();
   return app.listen(port, () => logger.info(`Server running on port ${port}`));
 }
 // Tests import the app without starting it. Anything else starts, and only ever reaches its own environment's database.

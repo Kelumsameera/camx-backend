@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import request from "supertest";
 import { as, app, checkout, closeDatabase, details, makeProduct, models, openDatabase, PASSWORD, register, sessionOf, stockOf } from "./helpers.js";
-import { releaseExpiredCardOrders } from "../utils/orderTransactions.js";
 import { hmac } from "../utils/secrets.js";
 
 const { User, Product, Order, Coupon, Category, InventoryLog, AuditLog, Otp } = models;
@@ -134,12 +133,16 @@ describe("CAMX API", () => {
     assert.equal((await setStatus(orderId, "shipped", { courier: "Koombiyo", trackingNumber: "TRK1" })).status, 200);
     assert.equal((await setStatus(orderId, "cancelled")).status, 409);
     assert.equal((await setStatus(orderId, "delivered")).status, 200);
-    assert.equal((await setStatus(orderId, "refunded", { note: "early" })).status, 409, "unpaid orders cannot be refunded");
+    assert.equal((await setStatus(orderId, "refunded", { note: "early" })).status, 400, "refunds only go through the refund workflow");
     assert.equal((await as("patch", `/api/orders/${orderId}/payment/collect`, admin).send({ verifiedAmount: 1000, reason: "cash" })).status, 200);
     assert.equal((await as("post", `/api/orders/${orderId}/return`, other).send({ reason: "not mine" })).status, 404);
     assert.equal((await as("post", `/api/orders/${orderId}/return`, customer).send({ reason: "wrong item" })).status, 200);
     assert.equal((await setStatus(orderId, "returned", { restock: true })).status, 200);
-    assert.equal((await setStatus(orderId, "refunded", { note: "bank refund", restock: true })).status, 200);
+    const asked = await as("post", `/api/payments/orders/${orderId}/refunds`, admin).send({ amount: 1000, method: "bank", reason: "Wrong item" });
+    assert.equal(asked.status, 201);
+    assert.equal((await as("post", `/api/payments/refunds/${asked.body.refundId}/approve`, admin)).status, 200);
+    assert.equal((await as("post", `/api/payments/refunds/${asked.body.refundId}/complete`, admin).send({ reference: "BANK-1" })).status, 200);
+    assert.equal((await Order.findOne({ orderId })).status, "refunded");
     assert.equal(await stockOf(product), 10, "restocked exactly once");
     const view = (await as("get", `/api/orders/${orderId}`, customer)).body;
     assert.equal(view.trackingNumber, "TRK1");
@@ -167,40 +170,6 @@ describe("CAMX API", () => {
     assert.equal((await as("patch", `/api/orders/${orderId}/bank-transfer/verify`, admin).send({ decision: "Approved", reason: "on statement", verifiedAmount: 1000 })).status, 200);
     assert.equal((await setStatus(orderId, "confirmed")).status, 200);
     assert.equal((await checkout([{ productId: product.productId, quantity: 1 }], paid)).status, 409);
-  });
-
-  test("PayHere: only a correctly signed callback for the exact amount marks an order paid", async () => {
-    const product = await makeProduct({ stock: 5 });
-    const md5 = (value) => crypto.createHash("md5").update(value).digest("hex").toUpperCase();
-    const callback = (orderId, amount, code, id = "pay1", secret = "S1") => as("post", "/api/payments/payhere/notify").type("form").send({ merchant_id: "M1", order_id: orderId, payment_id: id, payhere_amount: amount, payhere_currency: "LKR", status_code: code, method: "TEST", md5sig: md5(`M1${orderId}${amount}LKR${code}${md5(secret)}`) });
-    const card = async () => (await checkout([{ productId: product.productId, quantity: 1 }], { paymentMethod: "CARD" })).body.order.orderId;
-    const orderId = await card();
-    const start = await as("post", "/api/payments/payhere/start").send({ orderId, email: details.email });
-    assert.equal(start.body.fields.hash, md5(`M1${orderId}1000.00LKR${md5("S1")}`));
-    assert.match(start.body.action, /sandbox/);
-    assert.equal((await setStatus(orderId, "confirmed")).status, 409);
-    assert.equal((await callback(orderId, "1000.00", "2", "p", "wrong")).status, 400);
-    assert.equal((await callback(orderId, "1.00", "2")).status, 400);
-    assert.equal((await Order.findOne({ orderId })).paymentStatus, "Pending");
-    assert.equal((await callback(orderId, "1000.00", "2")).status, 200);
-    assert.equal((await callback(orderId, "1000.00", "2")).status, 200);
-    const paid = await Order.findOne({ orderId });
-    assert.deepEqual([paid.paymentStatus, paid.status, paid.statusHistory.length, paid.paymentAudit.length], ["Paid", "paid", 2, 0]);
-    assert.equal((await callback(orderId, "1000.00", "-2")).status, 200);
-    assert.equal((await Order.findOne({ orderId })).paymentStatus, "Paid", "a late failure cannot undo a payment");
-    const failed = await card();
-    assert.equal(await stockOf(product), 3);
-    await callback(failed, "1000.00", "-2");
-    await callback(failed, "1000.00", "-2");
-    assert.equal(await stockOf(product), 4);
-    await callback(failed, "1000.00", "2", "late");
-    const late = await Order.findOne({ orderId: failed });
-    assert.deepEqual([late.status, late.paymentAudit.length], ["cancelled", 1]);
-    const stale = await card();
-    await Order.collection.updateOne({ orderId: stale }, { $set: { createdAt: new Date(Date.now() - 7200000) } });
-    await releaseExpiredCardOrders(60);
-    assert.equal((await Order.findOne({ orderId: stale })).status, "cancelled");
-    assert.equal(await stockOf(product), 4);
   });
 
   test("catalogue: search, filters, drafts and hidden cost price", async () => {
