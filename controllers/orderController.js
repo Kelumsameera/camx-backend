@@ -1,7 +1,7 @@
 import Order from "../models/Order.js";
 import Product from "../models/Product.js";
 import User from "../models/User.js";
-import { isAdmin } from "../middleware/auth.js";
+import { can } from "../middleware/auth.js";
 import logger from "../utils/logger.js";
 import { generateCsv } from "../utils/csvSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
@@ -12,7 +12,8 @@ import { allowedTransitions, TARGET_STATUSES } from "../utils/orderStatus.js";
 import { normalizeCouponCode, resolveCoupon } from "../utils/coupons.js";
 import { payhereConfig } from "../utils/payhere.js";
 import { shippingConfig } from "../utils/shipping.js";
-import { notifyOrder } from "../utils/mailer.js";
+import { notifyOrder, orderEmail } from "../utils/mailer.js";
+import { queueEmailSafely } from "../utils/emailQueue.js";
 import { calculateFinancials, paidOrderFilter, paidOrderExpression, cents } from "../utils/orderFinancials.js";
 
 const RETURN_WINDOW_DAYS = Number(process.env.RETURN_WINDOW_DAYS) || 7;
@@ -67,7 +68,6 @@ export async function checkoutOrder(req, res) {
   const isPOS = req.checkoutChannel === "pos";
   const paymentMethod = req.body.paymentMethod === undefined ? (isPOS ? "CASH" : "COD") : req.body.paymentMethod;
   const allowedMethods = isPOS ? ["CASH"] : ["COD", "BANK_TRANSFER", ...(payhereConfig() ? ["CARD"] : [])];
-  if (isPOS && !isAdmin(req)) return res.status(req.user ? 403 : 401).json({ success: false, message: "Admin access is required for POS checkout." });
   if (!allowedMethods.includes(paymentMethod)) return res.status(400).json({ success: false, message: "Unsupported payment method. Allowed methods: " + allowedMethods.join(", ") + "." });
   let bankTransfer;
   if (paymentMethod === "BANK_TRANSFER") {
@@ -81,7 +81,6 @@ export async function checkoutOrder(req, res) {
     const checkout = prepareCheckout(req, paymentMethod, bankTransfer);
     const { order, replayed } = await createOrderTransaction(checkout);
     logger.info("Checkout completed", { orderId: order.orderId, replayed });
-    if (!replayed && !isPOS) notifyOrder(order);
     return res.status(replayed ? 200 : 201).json({ success: true, message: replayed ? "Order already processed (idempotent response)." : "Order completed successfully.", order: isPOS ? adminOrder(order) : customerOrder(order) });
   } catch (error) {
     logger.error("Checkout transaction failed", error);
@@ -107,9 +106,9 @@ export async function getOrders(req, res) {
   try {
     const { page, limit, skip } = parsePagination(req, 20, 100);
 
-    if (!isAdmin(req) && !req.user) return res.status(401).json({ success: false, message: "Unauthorized" });
-    const filter = isAdmin(req) ? adminOrderFilter(req.query) : { userEmail: req.user.email.toLowerCase() };
-    const orders = (await Order.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit)).map(isAdmin(req) ? adminOrder : customerOrder);
+    const staff = can(req, "orders.read") && req.query.mine !== "true";
+    const filter = staff ? adminOrderFilter(req.query) : { userEmail: req.user.email.toLowerCase() };
+    const orders = (await Order.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit)).map(staff ? adminOrder : customerOrder);
     if (req.query.paginated === "true") {
       const total = await Order.countDocuments(filter);
       return res.json({ orders, page, limit, total, totalPages: Math.ceil(total / limit) });
@@ -136,11 +135,12 @@ export async function getOrderById(req, res) {
     // Allow Admin OR the user who owns the order
     const isOwner = req.user && req.user.email && order.userEmail && req.user.email.toLowerCase() === order.userEmail.toLowerCase();
 
-    if (!isAdmin(req) && !isOwner) {
+    const staff = can(req, "orders.read");
+    if (!staff && !isOwner) {
       return res.status(403).json({ success: false, message: "Forbidden: Access denied to this order" });
     }
 
-    return res.status(200).json(isAdmin(req) ? adminOrder(order) : customerOrder(order));
+    return res.status(200).json(staff ? adminOrder(order) : customerOrder(order));
   } catch (error) {
     logger.error("GET ORDER ERROR", error);
     return res.status(500).json({ success: false, message: "Error fetching order." });
@@ -151,10 +151,6 @@ export async function getOrderById(req, res) {
 // SALES ANALYTICS (ADMIN ONLY) (CAMX-009)
 // ======================================
 export async function getSalesAnalytics(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Forbidden: Admins only." });
-  }
-
   try {
     const stats = await Order.aggregate([
       {
@@ -183,10 +179,6 @@ export async function getSalesAnalytics(req, res) {
 // DOWNLOAD CSV (CAMX-022)
 // ======================================
 export async function downloadOrdersCsv(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Forbidden: Admins only." });
-  }
-
   try {
     const orders = await Order.find().sort({ createdAt: -1 }).limit(1000);
 
@@ -211,10 +203,6 @@ export async function downloadOrdersCsv(req, res) {
 // UPDATE ORDER STATUS (ADMIN ONLY) (CAMX-014)
 // ======================================
 export async function updateOrderStatus(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Forbidden: Admins only." });
-  }
-
   const { orderId } = req.params;
   const { status, note = "", courier = "", trackingNumber = "", restock = false } = req.body;
   if (!TARGET_STATUSES.includes(status)) return res.status(400).json({ success: false, message: `Invalid order status. Allowed values: ${TARGET_STATUSES.join(", ")}` });
@@ -244,7 +232,7 @@ export async function updateOrderStatus(req, res) {
       if (!order) return res.status(409).json({ success: false, message: "This order was just changed by someone else. Refresh and try again." });
     }
     logger.info("Order status updated", { orderId, status });
-    notifyOrder(order);
+    if (!["cancelled", "returned", "refunded"].includes(status)) await notifyOrder(order); // The others queue it inside their transaction.
     return res.json({ success: true, message: `Order marked as ${status}.`, order: adminOrder(order) });
   } catch (error) {
     logger.error("UPDATE ORDER STATUS ERROR", error);
@@ -256,7 +244,6 @@ export async function updateOrderStatus(req, res) {
 export async function cancelOwnOrder(req, res) {
   try {
     const order = await cancelOrderTransaction(req.params.orderId, req.user.email, { userEmail: req.user.email.toLowerCase() });
-    notifyOrder(order);
     return res.json({ success: true, message: "Order cancelled.", order: customerOrder(order) });
   } catch (error) {
     logger.error("CUSTOMER CANCEL ERROR", error);
@@ -273,6 +260,7 @@ export async function requestReturn(req, res) {
     if (!customerOrder(current).canReturn) return res.status(409).json({ success: false, message: "This order cannot be returned online. Please contact us." });
     const order = await Order.findOneAndUpdate({ _id: current._id, status: "delivered", returnRequest: { $exists: false } }, { $set: { returnRequest: { reason: reason.trim(), status: "Requested", requestedAt: new Date() } } }, { returnDocument: "after", runValidators: true });
     if (!order) return res.status(409).json({ success: false, message: "A return was already requested." });
+    await queueEmailSafely(orderEmail(order, "return_requested"));
     return res.json({ success: true, order: customerOrder(order) });
   } catch (error) { logger.error("RETURN REQUEST ERROR", error); return res.status(500).json({ success: false, message: "Unable to request a return." }); }
 }
@@ -280,6 +268,7 @@ export async function requestReturn(req, res) {
 export async function rejectReturn(req, res) {
   try {
     const order = await Order.findOneAndUpdate({ orderId: req.params.orderId, status: "delivered", "returnRequest.status": "Requested" }, { $set: { "returnRequest.status": "Rejected", "returnRequest.resolvedAt": new Date() } }, { returnDocument: "after" });
+    if (order) await queueEmailSafely(orderEmail(order, "return_rejected"));
     return order ? res.json({ success: true, order: adminOrder(order) }) : res.status(409).json({ success: false, message: "There is no open return request for this order." });
   } catch (error) { logger.error("REJECT RETURN ERROR", error); return res.status(500).json({ success: false, message: "Unable to update the return." }); }
 }
@@ -305,7 +294,6 @@ export function getBankTransferConfig(req, res) {
 }
 
 export async function verifyBankTransfer(req, res) {
-  if (!isAdmin(req)) return res.status(req.user ? 403 : 401).json({ success: false, message: "Admin access required." });
   const { decision, reason, verifiedAmount } = req.body;
   if (!["Approved", "Rejected"].includes(decision) || typeof reason !== "string" || reason.trim().length < 3 || reason.length > 500) {
     return res.status(400).json({ success: false, message: "Choose Approved or Rejected and provide a verification note (3–500 characters)." });
@@ -325,7 +313,8 @@ export async function verifyBankTransfer(req, res) {
     }, { returnDocument: "after", runValidators: true });
     if (!order) return res.status(409).json({ success: false, message: "Order cannot be verified: check the amount, current payment status and cancellation state. Refresh the order." });
     logger.security("Bank transfer verified", { orderId: order.orderId, actorEmail: req.user.email, decision });
-    if (decision === "Approved") notifyOrder(order);
+    if (decision === "Approved") await notifyOrder(order);
+    else await queueEmailSafely(orderEmail(order, "order_bank_rejected"));
     return res.json({ success: true, order: adminOrder(order) });
   } catch (error) {
     logger.error("Bank transfer verification failed", error);
@@ -337,10 +326,6 @@ export async function verifyBankTransfer(req, res) {
 // DASHBOARD STATS (ADMIN ONLY)
 // ======================================
 export async function getDashboardStats(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Forbidden: Admins only" });
-  }
-
   try {
     const totalOrders = await Order.countDocuments();
     const revenueData = await Order.aggregate([{ $match: paidOrderFilter }, { $group: { _id: null, total: { $sum: "$total" } } }]);
@@ -379,11 +364,6 @@ export async function getDashboardStats(req, res) {
 // COMPREHENSIVE ANALYTICS (ADMIN ONLY) (CAMX-009)
 // ======================================
 export async function getComprehensiveAnalytics(req, res) {
-  // REQUIRE ADMIN AUTH (CAMX-009)
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Forbidden: Admins only." });
-  }
-
   try {
     const now = new Date();
     const localDay = new Date(now.getTime() + 19800000).toISOString().slice(0, 10);
@@ -474,7 +454,6 @@ export async function getComprehensiveAnalytics(req, res) {
 }
 
 export async function collectPayment(req, res) {
-  if (!isAdmin(req)) return res.status(403).json({ message: "Admin access required." });
   try {
     const { verifiedAmount, reason } = req.body;
     cents(verifiedAmount, "Collected amount");

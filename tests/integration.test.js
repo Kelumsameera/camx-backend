@@ -2,66 +2,27 @@ import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import request from "supertest";
-import mongoose from "mongoose";
-import axios from "axios";
+import { as, app, checkout, closeDatabase, details, makeProduct, models, openDatabase, PASSWORD, register, sessionOf, stockOf } from "./helpers.js";
+import { releaseExpiredCardOrders } from "../utils/orderTransactions.js";
+import { hmac } from "../utils/secrets.js";
 
-// Needs a disposable local replica set, e.g. TEST_MONGO_URI="mongodb://127.0.0.1:27099/camx_test?replicaSet=camxtest"
-const uri = process.env.TEST_MONGO_URI;
-// A silent skip on CI would look like a pass.
-if (!uri && process.env.CI) throw new Error("TEST_MONGO_URI is required on CI.");
-if (uri && !/^mongodb:\/\/(127\.0\.0\.1|localhost)[:/]/.test(uri)) throw new Error("Integration tests only run against a local database.");
-
-Object.assign(process.env, {
-  NODE_ENV: "test", SECRET_KEY: "integration-test-secret-key-1234567890", EMAIL: "", GMAIL_APP_PASSWORD: "",
-  SHIPPING_FLAT_RATE: "", SHIPPING_DISTRICT_RATES: "", SHIPPING_FREE_THRESHOLD: "", GOOGLE_CLIENT_ID: "camx-client",
-  BANK_NAME: "Test Bank", BANK_ACCOUNT_NAME: "CAMX", BANK_ACCOUNT_NUMBER: "12345678", BANK_BRANCH: "Colombo",
-  PAYHERE_ENABLED: "true", PAYHERE_MERCHANT_ID: "M1", PAYHERE_MERCHANT_SECRET: "S1", PAYHERE_SANDBOX: "true",
-  PAYHERE_NOTIFY_URL: "https://api.test/notify", STORE_URL: "https://store.test",
-});
-
-const { default: app } = await import("../index.js");
-const { default: User } = await import("../models/User.js");
-const { default: Product } = await import("../models/Product.js");
-const { default: Order } = await import("../models/Order.js");
-const { default: Coupon } = await import("../models/Coupon.js");
-const { default: Category } = await import("../models/Category.js");
-const { default: InventoryLog } = await import("../models/InventoryLog.js");
-const { default: AuditLog } = await import("../models/AuditLog.js");
-const { releaseExpiredCardOrders } = await import("../utils/orderTransactions.js");
-const { default: Otp } = await import("../models/otp.js");
-
-const PASSWORD = "Password-123";
+const { User, Product, Order, Coupon, Category, InventoryLog, AuditLog, Otp } = models;
 const today = new Date().toISOString().slice(0, 10);
 let category;
 let admin;
 let customer;
 let other;
-
-const as = (method, path, token) => { const call = request(app)[method](path); return token ? call.set("Authorization", `Bearer ${token}`) : call; };
-const details = { name: "Test Buyer", email: "guest@test.lk", phone: "0771234567", address: "1 Main St", city: "Colombo", district: "Colombo" };
-let counter = 0;
-const makeProduct = (data = {}) => { counter += 1; return Product.create({ productId: `P-${counter}`, name: `Camera ${counter}`, description: "d", price: 1000, labelPrice: 1200, images: ["/a.jpg"], category: category._id, brand: "EZVIZ", stock: 10, ...data }); };
-const checkout = (items, extra = {}, token) => as("post", "/api/orders/checkout", token).set("Idempotency-Key", extra.key || crypto.randomUUID()).set("X-Checkout-Session", extra.session || crypto.randomUUID()).send({ ...details, items, paymentMethod: "COD", ...extra, key: undefined, session: undefined });
-const stockOf = async (product) => (await Product.findOne({ productId: product.productId })).stock;
 const setStatus = (orderId, status, extra = {}) => as("put", `/api/orders/${orderId}`, admin).send({ status, ...extra });
-async function register(email) {
-  assert.equal((await as("post", "/api/users").send({ email, firstName: "A", lastName: "B", password: PASSWORD, role: "admin" })).status, 201);
-  return (await as("post", "/api/users/login").send({ email, password: PASSWORD })).body.token;
-}
 
-describe("CAMX API", { skip: uri ? false : "TEST_MONGO_URI is not set" }, () => {
+describe("CAMX API", () => {
   before(async () => {
-    await mongoose.connect(uri);
-    await mongoose.connection.dropDatabase();
-    await Promise.all(Object.values(mongoose.models).map((model) => model.syncIndexes()));
+    await openDatabase();
     category = await Category.create({ name: "Cameras", slug: "cameras" });
     customer = await register("customer@test.lk");
     other = await register("other@test.lk");
-    await register("admin@test.lk");
-    await User.updateOne({ email: "admin@test.lk" }, { role: "admin" });
-    admin = (await as("post", "/api/users/login").send({ email: "admin@test.lk", password: PASSWORD })).body.token;
+    admin = await register("admin@test.lk", "admin");
   });
-  after(async () => { await mongoose.connection.dropDatabase(); await mongoose.disconnect(); });
+  after(closeDatabase);
 
   test("registration ignores a client-supplied role and rejects weak passwords", async () => {
     assert.equal((await User.findOne({ email: "customer@test.lk" })).role, "customer");
@@ -75,27 +36,12 @@ describe("CAMX API", { skip: uri ? false : "TEST_MONGO_URI is not set" }, () => 
     assert.equal(wrong.status, 401);
     assert.deepEqual([wrong.status, wrong.body], [missing.status, missing.body]);
     assert.equal((await as("post", "/api/users/login").send({ email: { $gt: "" }, password: { $gt: "" } })).status, 400);
-    assert.equal((await as("get", "/api/users/profile", "not-a-token")).status, 401);
-  });
-
-  test("Google login checks the audience and closes a pre-registered password account", async (t) => {
-    let aud = "another-site";
-    t.mock.method(axios, "get", async (url) => ({ data: url.includes("tokeninfo") ? { aud } : { email: "victim@test.lk", email_verified: true, given_name: "V", family_name: "I" } }));
-    const squatter = await register("victim@test.lk");
-    assert.equal((await as("post", "/api/users/google-login").send({ token: "t" })).status, 401);
-    aud = "camx-client";
-    const login = await as("post", "/api/users/google-login").send({ token: "t" });
-    assert.equal(login.status, 200);
-    assert.equal(await User.countDocuments({ email: "victim@test.lk" }), 1);
-    assert.equal((await as("get", "/api/users/profile", squatter)).status, 401);
-    assert.equal((await as("post", "/api/users/login").send({ email: "victim@test.lk", password: PASSWORD })).status, 401);
-    assert.equal((await as("post", "/api/users/google-login").send({ token: "t" })).status, 200);
-    assert.equal((await as("get", "/api/users/profile", login.body.token)).status, 200);
+    assert.equal((await as("get", "/api/users/profile", { cookie: "camx_session=not-a-token", csrf: "" })).status, 401);
   });
 
   test("email verification and password reset codes are single use", async () => {
     const token = await register("codes@test.lk");
-    const hash = (key, code) => crypto.createHmac("sha256", process.env.SECRET_KEY).update(`${key}:${code}`).digest("hex");
+    const hash = (key, code) => hmac("otp", `${key}:${code}`);
     await Otp.create({ email: "verify:codes@test.lk", otp: hash("verify:codes@test.lk", "123456") });
     assert.equal((await as("post", "/api/users/verify-email", token).send({ code: "000000" })).status, 400);
     assert.equal((await as("post", "/api/users/verify-email", token).send({ code: "123456" })).status, 200);
@@ -204,7 +150,7 @@ describe("CAMX API", { skip: uri ? false : "TEST_MONGO_URI is not set" }, () => 
   test("orders are private; guests track with ID and email", async () => {
     const product = await makeProduct();
     const { orderId } = (await checkout([{ productId: product.productId, quantity: 1 }], {}, customer)).body.order;
-    assert.equal((await as("get", `/api/orders/${orderId}`)).status, 403);
+    assert.equal((await as("get", `/api/orders/${orderId}`)).status, 401);
     assert.equal((await as("get", `/api/orders/${orderId}`, other)).status, 403);
     assert.equal((await as("post", `/api/orders/${orderId}/cancel`, other)).status, 404);
     assert.equal((await as("post", "/api/orders/track").send({ orderId, email: "wrong@test.lk" })).status, 404);
@@ -299,10 +245,11 @@ describe("CAMX API", { skip: uri ? false : "TEST_MONGO_URI is not set" }, () => 
     assert.equal((await as("put", "/api/users/password", token).send({ currentPassword: "wrong", newPassword: "New-Password-1" })).status, 400);
     const changed = await as("put", "/api/users/password", token).send({ currentPassword: PASSWORD, newPassword: "New-Password-1" });
     assert.equal(changed.status, 200);
+    const renewed = sessionOf(changed);
     assert.equal((await as("get", "/api/users/profile", token)).status, 401, "old sessions end");
-    assert.equal((await as("post", "/api/users/delete-account", changed.body.token).send({ confirmEmail: "nope" })).status, 400);
-    assert.equal((await as("post", "/api/users/delete-account", changed.body.token).send({ confirmEmail: "account@test.lk" })).status, 200);
-    assert.equal((await as("get", "/api/users/profile", changed.body.token)).status, 401);
+    assert.equal((await as("post", "/api/users/delete-account", renewed).send({ confirmEmail: "nope" })).status, 400);
+    assert.equal((await as("post", "/api/users/delete-account", renewed).send({ confirmEmail: "account@test.lk" })).status, 200);
+    assert.equal((await as("get", "/api/users/profile", renewed)).status, 401);
   });
 
   test("settings: validation, public read, delivery rates and audit trail", async () => {

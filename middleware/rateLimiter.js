@@ -1,6 +1,16 @@
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import { isIP } from "node:net";
+import { safeEqual } from "../utils/secrets.js";
 
 const isTest = process.env.NODE_ENV === "test";
+
+// Browsers reach this API through the storefront. Only a caller that knows STOREFRONT_KEY may say whose request it passes on.
+export function identifyClient(req, res, next) {
+  req.fromStorefront = Boolean(process.env.STOREFRONT_KEY) && safeEqual(req.get("x-storefront-key"), process.env.STOREFRONT_KEY);
+  const ip = req.fromStorefront ? req.get("x-client-ip") : "";
+  if (ip && isIP(ip)) req.clientIp = ip;
+  next();
+}
 
 // Generic helper to create rate limiters
 function createLimiter(windowMs, max, message) {
@@ -14,8 +24,9 @@ function createLimiter(windowMs, max, message) {
     max,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: (req) => ipKeyGenerator(req.clientIp || req.ip),
     // The storefront server renders pages for many visitors from one IP address.
-    skip: (req) => req.method === "GET" && Boolean(process.env.STOREFRONT_KEY) && req.get("x-storefront-key") === process.env.STOREFRONT_KEY,
+    skip: (req) => req.method === "GET" && req.fromStorefront === true && !req.clientIp,
     message: {
       success: false,
       message: message || "Too many requests. Please try again later.",
@@ -29,6 +40,9 @@ export const authLimiter = createLimiter(
   15, // max 15 requests per IP
   "Too many authentication attempts. Please try again after 15 minutes.",
 );
+
+// Harmless steps that a person may repeat while setting up an authenticator app.
+export const codeLimiter = createLimiter(15 * 60 * 1000, 60, "Too many attempts. Please try again in a few minutes.");
 
 // Rate limiter for Checkout and Payments
 export const checkoutLimiter = createLimiter(

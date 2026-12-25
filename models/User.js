@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { ROLES } from "../config/permissions.js";
 
 const addressSchema = new mongoose.Schema({
   label: { type: String, trim: true, maxlength: 40, default: "Home" },
@@ -36,9 +37,22 @@ const userSchema = new mongoose.Schema(
       select: false, // Prevents password hash leakage in normal queries
     },
     tokenVersion: { type: Number, default: 0 },
+    // False for accounts opened with Google, whose stored password is random and unknown to everyone.
+    passwordSet: { type: Boolean, default: true },
+    googleId: { type: String },
+    // Registered but the email address was never confirmed; such an account cannot sign in yet.
+    registrationPending: { type: Boolean, default: false },
+    mfa: {
+      enabled: { type: Boolean, default: false },
+      secret: { type: String, select: false }, // Encrypted
+      pendingSecret: { type: String, select: false },
+      recoveryCodes: { type: [String], default: undefined, select: false }, // Keyed hashes
+      lastStep: { type: Number, default: 0, select: false },
+      enabledAt: Date,
+    },
     role: {
       type: String,
-      enum: ["customer", "admin", "user"],
+      enum: ROLES,
       default: "customer",
     },
     isBlocked: {
@@ -65,6 +79,9 @@ const userSchema = new mongoose.Schema(
     timestamps: true,
   },
 );
+
+userSchema.index({ googleId: 1 }, { unique: true, partialFilterExpression: { googleId: { $type: "string" } } });
+userSchema.index({ role: 1 });
 
 const User = mongoose.models.User || mongoose.model("User", userSchema);
 export default User;

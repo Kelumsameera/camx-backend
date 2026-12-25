@@ -1,7 +1,6 @@
 import { BetaAnalyticsDataClient } from "@google-analytics/data";
 import path from "path";
 import fs from "fs";
-import { isAdmin } from "../middleware/auth.js";
 import logger from "../utils/logger.js";
 
 const keyFilePath = path.join(process.cwd(), "camx-analytics-key.json");
@@ -22,10 +21,6 @@ if (fs.existsSync(keyFilePath)) {
 // ==========================================
 export async function getGoogleAnalyticsData(req, res) {
   // SECURITY: Require Admin Authorization (CAMX-010)
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Forbidden: Admins only" });
-  }
-
   if (!analyticsDataClient) {
     return res.status(503).json({
       success: false,

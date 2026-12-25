@@ -4,7 +4,7 @@ import Order from "../models/Order.js";
 import Category from "../models/Category.js";
 import InventoryLog from "../models/InventoryLog.js";
 import Review from "../models/review.js";
-import { isAdmin } from "../middleware/auth.js";
+import { can } from "../middleware/auth.js";
 import { sanitizeHtml, sanitizeText, sanitizeSpecifications } from "../utils/xssSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
 import logger from "../utils/logger.js";
@@ -97,8 +97,6 @@ async function formatProduct(body, index = 0) {
 // ==========================================
 export async function createProduct(req, res) {
   try {
-    if (req.user == null) return res.status(401).json({ success: false, message: "Unauthorized" });
-    if (!isAdmin(req)) return res.status(403).json({ success: false, message: "Forbidden: Admins only" });
 
     if (!req.body.name || req.body.price === undefined || !req.body.category) {
       return res.status(400).json({ success: false, message: "Product name, price, and category are required." });
@@ -178,9 +176,9 @@ async function catalogueFilter(query, admin) {
 export async function getAllProducts(req, res) {
   try {
     const { page, limit, skip } = parsePagination(req, 24, 100);
-    const filter = await catalogueFilter(req.query, isAdmin(req));
+    const filter = await catalogueFilter(req.query, can(req, "catalogue.read"));
     const sort = Object.hasOwn(SORTS, String(req.query.sort)) ? SORTS[req.query.sort] : SORTS.newest;
-    const products = await withRatings(await Product.find(filter).select(isAdmin(req) ? "+costPrice" : "").populate("category", "name slug").sort(sort).skip(skip).limit(limit));
+    const products = await withRatings(await Product.find(filter).select(can(req, "catalogue") ? "+costPrice" : "").populate("category", "name slug").sort(sort).skip(skip).limit(limit));
     if (req.query.paginated === "true") {
       const total = await Product.countDocuments(filter);
       return res.json({ products, page, limit, total, totalPages: Math.ceil(total / limit) });
@@ -237,8 +235,8 @@ export async function getHomeProducts(req, res) {
 
 export async function getProductById(req, res) {
   try {
-    const product = await Product.findOne({ productId: req.params.productId }).select(isAdmin(req) ? "+costPrice" : "").populate("category", "name slug");
-    if (!product || (product.isPublished === false && !isAdmin(req))) return res.status(404).json({ success: false, message: "Product not found" });
+    const product = await Product.findOne({ productId: req.params.productId }).select(can(req, "catalogue") ? "+costPrice" : "").populate("category", "name slug");
+    if (!product || (product.isPublished === false && !can(req, "catalogue.read"))) return res.status(404).json({ success: false, message: "Product not found" });
     return res.status(200).json((await withRatings([product]))[0]);
   } catch (error) {
     logger.error("Error fetching product", error);
@@ -251,8 +249,6 @@ export async function getProductById(req, res) {
 // ==========================================
 export async function updateProduct(req, res) {
   try {
-    if (req.user == null) return res.status(401).json({ success: false, message: "Unauthorized" });
-    if (!isAdmin(req)) return res.status(403).json({ success: false, message: "Forbidden: Admins only" });
 
     const existingProduct = await Product.findOne({ productId: req.params.productId });
     if (!existingProduct) return res.status(404).json({ success: false, message: "Product not found" });
@@ -334,8 +330,6 @@ export async function updateProduct(req, res) {
 // ==========================================
 export async function deleteProduct(req, res) {
   try {
-    if (req.user == null) return res.status(401).json({ success: false, message: "Unauthorized" });
-    if (!isAdmin(req)) return res.status(403).json({ success: false, message: "Forbidden: Admins only" });
 
     const deletedProduct = await Product.findOneAndDelete({
       productId: req.params.productId,
@@ -355,8 +349,6 @@ export async function deleteProduct(req, res) {
 // ==========================================
 export async function bulkAddProducts(req, res) {
   try {
-    if (req.user == null) return res.status(401).json({ success: false, message: "Unauthorized" });
-    if (!isAdmin(req)) return res.status(403).json({ success: false, message: "Forbidden: Admins only" });
 
     const { products } = req.body;
     if (!Array.isArray(products) || products.length === 0) {

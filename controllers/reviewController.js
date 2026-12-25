@@ -4,7 +4,7 @@ import Review from "../models/review.js";
 import ReviewVote from "../models/ReviewVote.js";
 import Product from "../models/Product.js";
 import Order from "../models/Order.js";
-import { isAdmin } from "../middleware/auth.js";
+import { can } from "../middleware/auth.js";
 import { sanitizeHtml, sanitizeText } from "../utils/xssSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
 import logger from "../utils/logger.js";
@@ -287,7 +287,7 @@ export async function updateReview(req, res) {
     }
 
     // GUEST REVIEWS CANNOT BE MODIFIED / ONLY AUTHENTICATED OWNER OR ADMIN (CAMX-016)
-    if (!isAdmin(req) && (!review.userId || !isOwner(review, req))) {
+    if (!can(req, "reviews") && (!review.userId || !isOwner(review, req))) {
       return res.status(403).json({
         success: false,
         message: "Forbidden: You are not authorized to update this review",
@@ -337,7 +337,7 @@ export async function deleteReview(req, res) {
     }
 
     // GUEST REVIEWS CANNOT BE DELETED BY PUBLIC / ONLY AUTHENTICATED OWNER OR ADMIN (CAMX-016)
-    if (!isAdmin(req) && (!review.userId || !isOwner(review, req))) {
+    if (!can(req, "reviews") && (!review.userId || !isOwner(review, req))) {
       return res.status(403).json({
         success: false,
         message: "Forbidden: You are not authorized to delete this review",
@@ -364,10 +364,6 @@ export async function deleteReview(req, res) {
 // ADMIN GET ALL REVIEWS (CAMX-013, CAMX-025)
 // ==============================
 export async function adminGetAllReviews(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Access denied" });
-  }
-
   try {
     const { page, limit, skip } = parsePagination(req, 20, 100);
 
@@ -398,10 +394,6 @@ export async function adminGetAllReviews(req, res) {
 // ADMIN UPDATE REVIEW
 // ==============================
 export async function adminUpdateReview(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Access denied" });
-  }
-
   try {
     const { reviewId } = req.params;
     const { title, comment, rating, hidden, deleted, status, adminReply } = req.body;
@@ -441,10 +433,6 @@ export async function adminUpdateReview(req, res) {
 // ADMIN DELETE REVIEW
 // ==============================
 export async function adminDeleteReview(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Access denied" });
-  }
-
   try {
     const { reviewId } = req.params;
     const review = await Review.findById(reviewId);
@@ -474,10 +462,6 @@ export async function adminDeleteReview(req, res) {
 // ADMIN RESTORE REVIEW
 // ==============================
 export async function adminRestoreReview(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({ success: false, message: "Access denied" });
-  }
-
   try {
     const { reviewId } = req.params;
     const review = await Review.findById(reviewId);

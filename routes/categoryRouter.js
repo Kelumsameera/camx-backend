@@ -1,6 +1,6 @@
 import express from "express";
 import { getAllCategories, getCategoryTree, getRootCategories, getCategoryChildren, getCategoryPath, createCategory, updateCategory, deleteCategory } from "../controllers/categoryController.js";
-import { requireAdmin } from "../middleware/auth.js";
+import { allow } from "../middleware/auth.js";
 
 const categoryRouter = express.Router();
 
@@ -12,8 +12,8 @@ categoryRouter.get("/:id/children", getCategoryChildren);
 categoryRouter.get("/:id/path", getCategoryPath);
 
 // Admin Mutation Routes
-categoryRouter.post("/", requireAdmin, createCategory);
-categoryRouter.put("/:id", requireAdmin, updateCategory);
-categoryRouter.delete("/:id", requireAdmin, deleteCategory);
+categoryRouter.post("/", allow("catalogue"), createCategory);
+categoryRouter.put("/:id", allow("catalogue"), updateCategory);
+categoryRouter.delete("/:id", allow("catalogue"), deleteCategory);
 
 export default categoryRouter;

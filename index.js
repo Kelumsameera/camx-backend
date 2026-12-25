@@ -1,5 +1,6 @@
 import { connectionOptions, resolveDatabase } from "./config/database.js";
 import { validateServerConfig } from "./utils/serverConfig.js";
+import { startEmailWorker } from "./utils/emailQueue.js";
 import { pendingIndexes } from "./utils/indexes.js";
 import express from "express";
 import mongoose from "mongoose";
@@ -11,7 +12,7 @@ import helmet from "helmet";
 import { authenticate } from "./middleware/auth.js";
 import { auditTrail } from "./middleware/auditTrail.js";
 import { releaseExpiredCardOrders } from "./utils/orderTransactions.js";
-import { generalLimiter } from "./middleware/rateLimiter.js";
+import { generalLimiter, identifyClient } from "./middleware/rateLimiter.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import logger from "./utils/logger.js";
 
@@ -25,6 +26,7 @@ import contactRouter from "./routes/contactRouter.js";
 import categoryRouter from "./routes/categoryRouter.js";
 import { couponRouter, settingsRouter, newsletterRouter, logRouter } from "./routes/storeRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
+import emailRouter from "./routes/emailRouter.js";
 
 dotenv.config();
 
@@ -56,11 +58,11 @@ app.use(
       if (!origin || allowedOrigins.includes(origin) || allowedOrigins.includes("*")) {
         return callback(null, true);
       }
-      return callback(new Error(`CORS policy does not allow access from origin: ${origin}`));
+      return callback(Object.assign(new Error("This origin is not allowed."), { statusCode: 403 }));
     },
-    credentials: true,
+    credentials: false, // The session cookie only travels through the storefront, never cross-origin.
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Checkout-Session", "X-Request-Id"],
+    allowedHeaders: ["Content-Type", "Idempotency-Key", "X-Checkout-Session", "X-Request-Id"],
   }),
 );
 
@@ -73,7 +75,7 @@ app.use(express.json({ limit: "1mb" }));
 // =========================
 // GENERAL RATE LIMITING (CAMX-021)
 // =========================
-app.use(generalLimiter);
+app.use(identifyClient, generalLimiter);
 
 // =========================
 // AUTHENTICATION MIDDLEWARE
@@ -106,6 +108,7 @@ app.use("/api/coupons", couponRouter);
 app.use("/api/settings", settingsRouter);
 app.use("/api/newsletter", newsletterRouter);
 app.use("/api/logs", logRouter);
+app.use("/api/emails", emailRouter);
 
 // Health check / root route
 app.get("/", (req, res) => {
@@ -140,6 +143,7 @@ export async function startServer() {
   logger.info("Connected to MongoDB successfully", { environment: database.name, database: mongoose.connection.name });
   // Checkout relies on unique indexes, so a database that was not migrated must not go unnoticed.
   if (!database.local) pendingIndexes().then((missing) => { if (missing.length) logger.error("Database indexes are missing: run npm run db:migrate", null, { missing: missing.map((item) => `${item.collection} ${JSON.stringify(item.key)}`) }); }).catch((error) => logger.error("Index check failed", error));
+  startEmailWorker();
   // Card orders hold stock while the customer pays; free it when they never do.
   setInterval(() => releaseExpiredCardOrders().catch((error) => logger.error("Releasing unpaid orders failed", error)), 5 * 60000).unref();
   return app.listen(port, () => logger.info(`Server running on port ${port}`));

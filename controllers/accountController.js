@@ -1,9 +1,12 @@
-import bcrypt from "bcrypt";
 import mongoose from "mongoose";
 import User from "../models/User.js";
 import Product from "../models/Product.js";
 import Order from "../models/Order.js";
-import { signToken } from "./userController.js";
+import Session from "../models/Session.js";
+import LoginEvent from "../models/LoginEvent.js";
+import { isStaffRole } from "../config/permissions.js";
+import { clearCookies } from "../utils/sessions.js";
+import { profileOf } from "./authController.js";
 import { sanitizeText } from "../utils/xssSanitizer.js";
 import logger from "../utils/logger.js";
 
@@ -14,11 +17,6 @@ function sendError(res, error) {
   if (error.name === "ValidationError") return bad(res, Object.values(error.errors)[0]?.message || "Check the details and try again.");
   logger.error("Account error", error);
   return res.status(500).json({ success: false, message: "Unable to update your account." });
-}
-
-export function profileOf(user) {
-  const { _id, email, firstName, lastName, role, isEmailVerified, isBlocked, image, phone, addresses } = user;
-  return { _id, id: _id, email, firstName, lastName, role, isEmailVerified, isBlocked, image, phone: phone || "", addresses: addresses || [] };
 }
 
 export async function getProfile(req, res) {
@@ -33,20 +31,6 @@ export async function updateProfile(req, res) {
   try {
     const user = await User.findByIdAndUpdate(req.user._id, { $set: { firstName: sanitizeText(firstName), lastName: sanitizeText(lastName), phone: phone.trim() } }, { returnDocument: "after", runValidators: true });
     return res.json(profileOf(user));
-  } catch (error) { return sendError(res, error); }
-}
-
-export async function changePassword(req, res) {
-  const { currentPassword, newPassword } = req.body;
-  if (typeof currentPassword !== "string" || typeof newPassword !== "string") return bad(res, "Enter your current and new password.");
-  if (newPassword.length < 8 || newPassword.length > 72) return bad(res, "The new password must be 8 to 72 characters.");
-  try {
-    const user = await User.findById(req.user._id).select("+password");
-    if (!(await bcrypt.compare(currentPassword, user.password))) return bad(res, "Your current password is incorrect.");
-    user.password = await bcrypt.hash(newPassword, 10);
-    user.tokenVersion = (user.tokenVersion ?? 0) + 1; // Signs out every other session.
-    await user.save();
-    return res.json({ success: true, message: "Password changed.", token: signToken(user) });
   } catch (error) { return sendError(res, error); }
 }
 
@@ -143,12 +127,13 @@ export async function saveBag(req, res) {
 
 // Personal data is erased; orders stay for accounting, detached from the account.
 export async function deleteAccount(req, res) {
-  if (req.user.role === "admin") return bad(res, "Admin accounts cannot be deleted here.");
+  if (isStaffRole(req.user.role)) return bad(res, "Staff accounts cannot be deleted here.");
   if (typeof req.body.confirmEmail !== "string" || req.body.confirmEmail.trim().toLowerCase() !== req.user.email) return bad(res, "Type your email address to confirm.");
   try {
     const open = await Order.exists({ userEmail: req.user.email, status: { $in: ["pending", "paid", "confirmed", "processing", "packed", "shipped"] } });
     if (open) return res.status(409).json({ success: false, message: "You have an order in progress. You can delete your account once it is delivered or cancelled." });
-    await User.deleteOne({ _id: req.user._id });
+    await Promise.all([User.deleteOne({ _id: req.user._id }), Session.deleteMany({ userId: req.user._id }), LoginEvent.deleteMany({ $or: [{ userId: req.user._id }, { email: req.user.email }] })]);
+    clearCookies(res);
     return res.json({ success: true, message: "Your account was deleted." });
   } catch (error) { return sendError(res, error); }
 }

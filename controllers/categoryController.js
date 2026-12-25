@@ -1,7 +1,6 @@
 import mongoose from "mongoose";
 import Category from "../models/Category.js";
 import Product from "../models/Product.js";
-import { isAdmin } from "../middleware/auth.js";
 import { sanitizeText, sanitizeHtml } from "../utils/xssSanitizer.js";
 import logger from "../utils/logger.js";
 
@@ -214,8 +213,6 @@ export async function getCategoryPath(req, res) {
 // ==========================================
 export async function createCategory(req, res) {
   try {
-    if (req.user == null) return res.status(401).json({ success: false, message: "Unauthorized" });
-    if (!isAdmin(req)) return res.status(403).json({ success: false, message: "Forbidden: Admins only" });
 
     const { name, description, image, parent, order, isActive } = req.body;
 
@@ -274,8 +271,6 @@ export async function createCategory(req, res) {
 // ==========================================
 export async function updateCategory(req, res) {
   try {
-    if (req.user == null) return res.status(401).json({ success: false, message: "Unauthorized" });
-    if (!isAdmin(req)) return res.status(403).json({ success: false, message: "Forbidden: Admins only" });
 
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -367,8 +362,6 @@ export async function updateCategory(req, res) {
 // ==========================================
 export async function deleteCategory(req, res) {
   try {
-    if (req.user == null) return res.status(401).json({ success: false, message: "Unauthorized" });
-    if (!isAdmin(req)) return res.status(403).json({ success: false, message: "Forbidden: Admins only" });
 
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {

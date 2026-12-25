@@ -1,50 +1,27 @@
-import nodemailer from "nodemailer";
-import logger from "./logger.js";
+import { queueEmail, queueEmailSafely } from "./emailQueue.js";
 
-let transporter;
-export const mailEnabled = () => Boolean(process.env.EMAIL && process.env.GMAIL_APP_PASSWORD);
+export const storeUrl = (path = "") => (process.env.STORE_URL ? `${process.env.STORE_URL.trim().replace(/\/+$/, "")}${path}` : "");
+export const alertAddress = () => (process.env.ADMIN_ALERT_EMAIL || process.env.EMAIL || "").trim();
 
-export async function sendMail(message) {
-  transporter ||= nodemailer.createTransport({ service: "gmail", auth: { user: process.env.EMAIL, pass: process.env.GMAIL_APP_PASSWORD } });
-  for (let attempt = 1; ; attempt += 1) {
-    try { return await transporter.sendMail({ from: process.env.EMAIL, ...message }); }
-    catch (error) {
-      if (attempt === 3 || error.code === "EAUTH") throw error; // Wrong credentials never succeed on retry.
-      await new Promise((resolve) => { setTimeout(resolve, attempt * 1000); });
-    }
-  }
+const publicOrder = ({ orderId, items, subtotal, discountGiven, shipping, total, courier, trackingNumber }) => ({
+  orderId, subtotal, discountGiven, shipping, total, courier, trackingNumber,
+  items: items.map(({ name, variantName, quantity, unitPrice }) => ({ name, variantName, quantity, unitPrice })),
+});
+
+export function orderEmail(order, template, extra = {}) {
+  return {
+    to: order.email, template, reference: order.orderId, dedupeKey: `${template}:${order.orderId}${extra.key ? `:${extra.key}` : ""}`,
+    data: { name: order.name, orderId: order.orderId, order: publicOrder(order), url: storeUrl(order.userEmail ? `/orders/${order.orderId}` : `/track-order?order=${encodeURIComponent(order.orderId)}`), ...extra.data },
+  };
 }
 
-const STATUS_TEXT = {
-  pending: "We have received your order.",
-  paid: "We have verified your payment.",
-  confirmed: "Your order is confirmed.",
-  processing: "We are preparing your order.",
-  packed: "Your order is packed and waiting for the courier.",
-  returned: "We have received your returned order.",
-  shipped: "Your order is on its way.",
-  delivered: "Your order has been delivered.",
-  cancelled: "Your order has been cancelled.",
-  refunded: "Your order has been refunded.",
-};
+// Tells the customer about the order's current status. Inside a transaction, pass its session.
+export function notifyOrder(order, session) {
+  const message = orderEmail(order, `order_${order.status}`);
+  return session ? queueEmail({ ...message, session }) : queueEmailSafely(message);
+}
 
 export function notifyLowStock(products) {
-  if (!mailEnabled() || !products.length) return;
-  sendMail({ to: process.env.EMAIL, subject: "CAMX.lk low stock", text: products.map((product) => `${product.name}: ${product.stock} left`).join("\n") })
-    .catch((error) => logger.error("Low stock alert failed", error));
-}
-
-// Best effort: a mail failure must never fail or delay the order itself.
-export function notifyOrder(order) {
-  if (!mailEnabled() || !order.email || order.email.endsWith("@store.local") || !STATUS_TEXT[order.status]) return;
-  const lines = [
-    `Hello ${order.name},`, "", STATUS_TEXT[order.status], "",
-    `Order: ${order.orderId}`,
-    ...order.items.map((item) => `- ${item.name}${item.variantName ? ` (${item.variantName})` : ""} x${item.quantity}`),
-    `Total: LKR ${order.total.toFixed(2)}`,
-    ...(order.trackingNumber ? ["", `Courier: ${order.courier || "-"}`, `Tracking number: ${order.trackingNumber}`] : []),
-    "", "CAMX.lk",
-  ];
-  sendMail({ to: order.email, subject: `CAMX.lk order ${order.status}: ${order.orderId}`, text: lines.join("\n") })
-    .catch((error) => logger.error("Order notification failed", error));
+  if (!products.length || !alertAddress()) return null;
+  return queueEmailSafely({ to: alertAddress(), template: "low_stock", data: { list: products.map((product) => `${product.name}: ${product.stock} left`).join("\n") } });
 }

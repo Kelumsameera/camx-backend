@@ -5,7 +5,7 @@ import Order from "../models/Order.js";
 import Product from "../models/Product.js";
 import { resolveCoupon, normalizeCouponCode } from "./coupons.js";
 import InventoryLog from "../models/InventoryLog.js";
-import { notifyLowStock } from "./mailer.js";
+import { notifyLowStock, notifyOrder } from "./mailer.js";
 import { shippingConfig } from "./shipping.js";
 import Coupon from "../models/Coupon.js";
 import { allowedTransitions } from "./orderStatus.js";
@@ -145,6 +145,7 @@ export async function createOrderTransaction(checkout) {
       });
       await order.save({ session });
       await InventoryLog.insertMany(movements.map((entry) => ({ ...entry, orderId: order.orderId })), { session });
+      if (!checkout.isPOS) await notifyOrder(order, session);
       result = { order, replayed: false };
       lowStock = crossed;
     }, transactionOptions);
@@ -183,8 +184,10 @@ async function inOrderTransaction(filter, work) {
     await session.withTransaction(async () => {
       const order = await Order.findOne(filter, null, { session });
       if (!order) throw new OrderError(404, "Order not found.");
+      const before = order.status;
       await work(order, session);
       await order.save({ session });
+      if (order.status !== before) await notifyOrder(order, session);
       result = order;
     }, transactionOptions);
     return result;

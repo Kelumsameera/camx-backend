@@ -59,7 +59,7 @@ export async function payhereNotify(req, res) {
         { $set: { status: "paid", paymentStatus: "Paid", paidAt: new Date(), payhere }, $push: { statusHistory: { status: "paid", at: new Date() } } },
         { returnDocument: "after" },
       );
-      if (paid) notifyOrder(paid);
+      if (paid) await notifyOrder(paid);
       else if (order.payhere?.paymentId !== payhere.paymentId || order.paymentStatus !== "Paid") {
         // Money arrived for an order that was already released or paid: staff must refund it.
         await Order.updateOne({ orderId: order.orderId }, { $push: { paymentAudit: { actorEmail: "payhere", reason: `Unexpected payment ${payhere.paymentId}; refund required`, verifiedAmount: order.total, at: new Date() } } });

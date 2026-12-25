@@ -1,5 +1,4 @@
 import Contact from "../models/contact.js";
-import { isAdmin } from "../middleware/auth.js";
 import { sanitizeText, sanitizeHtml } from "../utils/xssSanitizer.js";
 import { isValidEmail, parsePagination } from "../middleware/validate.js";
 import logger from "../utils/logger.js";
@@ -64,13 +63,6 @@ export async function createContact(req, res) {
 // GET ALL CONTACT MESSAGES (ADMIN) (CAMX-025)
 // =====================================
 export async function getAllContacts(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({
-      success: false,
-      message: "Access denied",
-    });
-  }
-
   try {
     const { page, limit, skip } = parsePagination(req, 10, 50);
 
@@ -98,13 +90,6 @@ export async function getAllContacts(req, res) {
 // GET CONTACT BY ID (ADMIN)
 // =====================================
 export async function getContactById(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({
-      success: false,
-      message: "Access denied",
-    });
-  }
-
   try {
     const { contactId } = req.params;
     const contact = await Contact.findById(contactId);
@@ -133,13 +118,6 @@ export async function getContactById(req, res) {
 // MARK AS REPLIED (ADMIN)
 // =====================================
 export async function markAsReplied(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({
-      success: false,
-      message: "Access denied",
-    });
-  }
-
   try {
     const { contactId } = req.params;
     const contact = await Contact.findById(contactId);
@@ -172,13 +150,6 @@ export async function markAsReplied(req, res) {
 // HIDE CONTACT MESSAGE (ADMIN)
 // =====================================
 export async function toggleHiddenContact(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({
-      success: false,
-      message: "Access denied",
-    });
-  }
-
   try {
     const { contactId } = req.params;
     const { hidden } = req.body;
@@ -213,13 +184,6 @@ export async function toggleHiddenContact(req, res) {
 // DELETE CONTACT MESSAGE (ADMIN)
 // =====================================
 export async function deleteContact(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({
-      success: false,
-      message: "Access denied",
-    });
-  }
-
   try {
     const { contactId } = req.params;
     const contact = await Contact.findById(contactId);
@@ -251,13 +215,6 @@ export async function deleteContact(req, res) {
 // RESTORE CONTACT MESSAGE (ADMIN)
 // =====================================
 export async function restoreContact(req, res) {
-  if (!isAdmin(req)) {
-    return res.status(403).json({
-      success: false,
-      message: "Access denied",
-    });
-  }
-
   try {
     const { contactId } = req.params;
     const contact = await Contact.findById(contactId);

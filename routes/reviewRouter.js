@@ -13,7 +13,7 @@ import {
   getProductRating,
   getFeaturedReviews,
 } from "../controllers/reviewController.js";
-import { requireAdmin } from "../middleware/auth.js";
+import { allow } from "../middleware/auth.js";
 import { reviewLimiter } from "../middleware/rateLimiter.js";
 
 const reviewRouter = express.Router();
@@ -39,10 +39,10 @@ reviewRouter.delete("/:reviewId", reviewLimiter, deleteReview);
 // ADMIN REVIEW ROUTES
 // =====================================
 
-reviewRouter.get("/admin/all", requireAdmin, adminGetAllReviews);
-reviewRouter.put("/admin/:reviewId", requireAdmin, adminUpdateReview);
-reviewRouter.delete("/admin/:reviewId", requireAdmin, adminDeleteReview);
-reviewRouter.patch("/admin/restore/:reviewId", requireAdmin, adminRestoreReview);
+reviewRouter.get("/admin/all", allow("reviews"), adminGetAllReviews);
+reviewRouter.put("/admin/:reviewId", allow("reviews"), adminUpdateReview);
+reviewRouter.delete("/admin/:reviewId", allow("reviews"), adminDeleteReview);
+reviewRouter.patch("/admin/restore/:reviewId", allow("reviews"), adminRestoreReview);
 
 // =====================================
 // SINGLE REVIEW ROUTE
