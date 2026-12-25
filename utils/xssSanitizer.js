@@ -56,6 +56,10 @@ export function sanitizeObjectStrings(obj) {
 
 export default { sanitizeHtml, sanitizeText, sanitizeObjectStrings };
 
+// Page text written by staff: headings, lists, tables, links and images, never scripts, styles or frames.
+const richXSS = new xss.FilterXSS({ ...xssOptions, whiteList: { ...xssOptions.whiteList, a: ["href", "title"], span: [], u: [], h2: [], h3: [], h4: [], hr: [], blockquote: [], table: [], thead: [], tbody: [], tr: [], th: ["colspan", "rowspan"], td: ["colspan", "rowspan"], img: ["src", "alt", "width", "height"] } });
+export const sanitizeRichText = (input) => richXSS.process(input).trim();
+
 const specificationXSS = new xss.FilterXSS({
   ...xssOptions,
   whiteList: { ...xssOptions.whiteList, table: [], thead: [], tbody: [], tfoot: [], tr: [], th: ["colspan", "rowspan"], td: ["colspan", "rowspan"], caption: [], h2: [], h3: [], h4: [], div: [], img: ["src", "alt", "width", "height"] },

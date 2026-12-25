@@ -26,6 +26,7 @@ import contactRouter from "./routes/contactRouter.js";
 import categoryRouter from "./routes/categoryRouter.js";
 import { couponRouter, settingsRouter, newsletterRouter, logRouter } from "./routes/storeRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
+import contentRouter from "./routes/contentRoutes.js";
 import emailRouter from "./routes/emailRouter.js";
 
 dotenv.config();
@@ -109,6 +110,7 @@ app.use("/api/settings", settingsRouter);
 app.use("/api/newsletter", newsletterRouter);
 app.use("/api/logs", logRouter);
 app.use("/api/emails", emailRouter);
+app.use("/api/content", contentRouter);
 
 // Health check / root route
 app.get("/", (req, res) => {

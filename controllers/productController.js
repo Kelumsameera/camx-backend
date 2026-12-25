@@ -177,6 +177,7 @@ export async function getAllProducts(req, res) {
   try {
     const { page, limit, skip } = parsePagination(req, 24, 100);
     const filter = await catalogueFilter(req.query, can(req, "catalogue.read"));
+    if (typeof req.query.ids === "string") filter.productId = { $in: req.query.ids.split(",").slice(0, 100) };
     const sort = Object.hasOwn(SORTS, String(req.query.sort)) ? SORTS[req.query.sort] : SORTS.newest;
     const products = await withRatings(await Product.find(filter).select(can(req, "catalogue") ? "+costPrice" : "").populate("category", "name slug").sort(sort).skip(skip).limit(limit));
     if (req.query.paginated === "true") {
