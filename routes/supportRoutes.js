@@ -7,6 +7,7 @@ import { MAX_FILE } from "../utils/ticketFiles.js";
 const router = express.Router();
 router.route("/tickets").post(contactLimiter, support.createTicket).get(allow("support"), support.listTickets);
 router.get("/mine", requireAuth, support.myTickets);
+router.route("/replies").get(allow("support"), support.readReplies).put(allow("orders"), support.saveReplies);
 router.get("/agents", allow("support"), support.listAgents);
 router.route("/tickets/:number").get(quoteLimiter, support.readTicket).patch(allow("support"), support.updateTicket);
 router.post("/tickets/:number/messages", quoteLimiter, support.reply);

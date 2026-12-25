@@ -19,6 +19,8 @@ import { RETURN_REASONS } from "../models/Ticket.js";
 import { openReturn, rejectReturnTicket } from "./supportController.js";
 import { sanitizeText } from "../utils/xssSanitizer.js";
 import { notifyOrder, orderEmail } from "../utils/mailer.js";
+import { fail } from "../utils/http.js";
+import { monthsLater } from "../utils/serials.js";
 import { queueEmail, queueEmailSafely } from "../utils/emailQueue.js";
 import { calculateFinancials, netTotal, paidOrderFilter, paidOrderExpression, cents } from "../utils/orderFinancials.js";
 
@@ -34,7 +36,7 @@ function customerOrder(order) {
   const { location, items, idempotencyKey, idempotencyScope, requestFingerprint, paymentAudit, cancelledBy, tillSession, attribution, statusHistory, bankTransfer, __v, ...rest } = order.toObject();
   return {
     ...rest,
-    items: items.map(({ locations, ...item }) => item),
+    items: items.map(({ locations, ...item }) => ({ ...item, ...(item.warrantyMonths && ["delivered", "COMPLETED", "fulfilled"].includes(order.status) ? { warrantyUntil: monthsLater(new Date(deliveredAt(order)), item.warrantyMonths) } : {}) })),
     statusHistory: (statusHistory || []).map(({ status, at }) => ({ status, at })),
     ...(bankTransfer ? { bankTransfer: { ...bankTransfer, audit: undefined } } : {}),
     canReturn: order.status === "delivered" && !returnRequestOf(order) && Date.now() - deliveredAt(order) < returnWindowDays() * 86400000,
@@ -240,6 +242,14 @@ export async function cancelOwnOrder(req, res) {
   }
 }
 
+// The chosen items, or undefined when the whole order comes back.
+function returnedItems(order, value) {
+  if (value === undefined) return undefined;
+  const lines = Array.isArray(value) ? value.slice(0, 50).map((line) => ({ line, item: order.items.find((entry) => entry.productId === line?.productId && (entry.variantSku || "") === (line.variantSku || "")) })) : [];
+  if (!lines.length || new Set(lines.map(({ item }) => item)).size !== lines.length || lines.some(({ line, item }) => !item || !Number.isSafeInteger(line.quantity) || line.quantity < 1 || line.quantity > item.quantity - (item.restockedQuantity || 0))) throw fail(400, "Choose what you are returning.");
+  if (lines.length === order.items.length && lines.every(({ line, item }) => line.quantity === item.quantity)) return undefined;
+  return lines.map(({ line, item }) => ({ productId: item.productId, variantSku: item.variantSku || "", name: [item.name, item.variantName].filter(Boolean).join(", "), quantity: line.quantity }));
+}
 export async function requestReturn(req, res) {
   const { reason } = req.body;
   if (typeof reason !== "string" || reason.trim().length < 5 || reason.length > 500) return res.status(400).json({ success: false, message: "Tell us why you are returning this order (5-500 characters)." });
@@ -247,14 +257,15 @@ export async function requestReturn(req, res) {
     const current = await Order.findOne({ orderId: req.params.orderId, userEmail: req.user.email.toLowerCase() });
     if (!current) return res.status(404).json({ success: false, message: "Order not found." });
     if (!customerOrder(current).canReturn) return res.status(409).json({ success: false, message: "This order cannot be returned online. Please contact us." });
+    const items = returnedItems(current, req.body.items);
     let order;
     await mongoose.connection.transaction(async (session) => {
-      order = await Order.findOneAndUpdate({ _id: current._id, status: "delivered", returnRequest: { $exists: false } }, { $set: { returnRequest: { reason: reason.trim(), status: "Requested", requestedAt: new Date() } } }, { returnDocument: "after", runValidators: true, session });
-      if (order) await openReturn(order, RETURN_REASONS.includes(req.body.category) ? req.body.category : "other", sanitizeText(reason), req.user, session);
+      order = await Order.findOneAndUpdate({ _id: current._id, status: "delivered", returnRequest: { $exists: false } }, { $set: { returnRequest: { reason: reason.trim(), ...(items && { items }), status: "Requested", requestedAt: new Date() } } }, { returnDocument: "after", runValidators: true, session });
+      if (order) await openReturn(order, RETURN_REASONS.includes(req.body.category) ? req.body.category : "other", sanitizeText(reason), req.user, session, items);
     });
     if (!order) return res.status(409).json({ success: false, message: "A return was already requested." });
     return res.json({ success: true, order: customerOrder(order) });
-  } catch (error) { logger.error("RETURN REQUEST ERROR", error); return res.status(500).json({ success: false, message: "Unable to request a return." }); }
+  } catch (error) { if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message }); logger.error("RETURN REQUEST ERROR", error); return res.status(500).json({ success: false, message: "Unable to request a return." }); }
 }
 
 export async function rejectReturn(req, res) {

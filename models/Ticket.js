@@ -17,10 +17,12 @@ const schema = new mongoose.Schema({
   subject: { type: String, required: true, maxlength: 200 },
   orderId: { type: String, default: null, index: true },
   item: { productId: String, variantSku: String, name: String, serial: String, quantity: Number },
+  items: { type: [{ _id: false, productId: String, variantSku: String, name: String, quantity: Number }], default: undefined }, // Only when part of an order comes back.
   // Return or warranty claim. The RMA number exists only once a claim is approved.
   claim: {
     rma: { type: String, default: null }, stage: { type: String, enum: STAGES }, reason: { type: String, enum: RETURN_REASONS }, resolution: { type: String, enum: RESOLUTIONS, default: "" },
     warranty: { type: String, enum: ["valid", "ended", "unknown"] }, warrantyUntil: { type: Date, default: null },
+    replacement: { type: new mongoose.Schema({ serial: String, location: String }, { _id: false }), default: undefined }, // The unit handed out from our own stock.
   },
   messages: [{
     from: { type: String, enum: ["customer", "staff"], required: true }, author: String, internal: { type: Boolean, default: false },

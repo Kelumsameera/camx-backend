@@ -1,6 +1,8 @@
 import mongoose from "mongoose";
 import Order from "../models/Order.js";
+import Product from "../models/Product.js";
 import SerialNumber from "../models/SerialNumber.js";
+import Setting from "../models/Setting.js";
 import Ticket, { RESOLUTIONS, RETURN_REASONS, TICKET_STATUS, TICKET_TYPES } from "../models/Ticket.js";
 import User from "../models/User.js";
 import { can } from "../middleware/auth.js";
@@ -9,9 +11,11 @@ import { STAFF_ROLES, roleAllows } from "../config/permissions.js";
 import { queueEmail } from "../utils/emailQueue.js";
 import { fail, guard, newNumber } from "../utils/http.js";
 import { alertAddress, orderEmail, storeUrl } from "../utils/mailer.js";
-import { returnOrderTransaction } from "../utils/orderTransactions.js";
+import { MAIN, needLocation } from "../utils/locations.js";
+import { restockItems, returnOrderTransaction } from "../utils/orderTransactions.js";
 import { hmac, safeEqual } from "../utils/secrets.js";
-import { monthsLater } from "../utils/serials.js";
+import { monthsLater, readSerials, sellSerials } from "../utils/serials.js";
+import { changeStock } from "../utils/stock.js";
 import { deleteFile, saveFile, sendFile } from "../utils/ticketFiles.js";
 import { sanitizeText } from "../utils/xssSanitizer.js";
 
@@ -21,11 +25,11 @@ const linkFor = (ticket) => storeUrl(`/support/${ticket.number}?key=${keyFor(tic
 const isClaim = (ticket) => ["return", "warranty"].includes(ticket.type);
 const deliveredAt = (order) => order.statusHistory?.findLast((entry) => ["delivered", "COMPLETED"].includes(entry.status))?.at || order.createdAt;
 
-const summary = (ticket) => ({ number: ticket.number, type: ticket.type, status: ticket.status, priority: ticket.priority, assignedTo: ticket.assignedTo, customer: ticket.customer, subject: ticket.subject, orderId: ticket.orderId, item: ticket.item?.productId ? ticket.item : null, claim: isClaim(ticket) ? ticket.claim : null, createdAt: ticket.createdAt, lastMessageAt: ticket.lastMessageAt });
+const summary = (ticket) => ({ number: ticket.number, type: ticket.type, status: ticket.status, priority: ticket.priority, assignedTo: ticket.assignedTo, customer: ticket.customer, subject: ticket.subject, orderId: ticket.orderId, item: ticket.item?.productId ? ticket.item : null, items: ticket.items?.length ? ticket.items : null, claim: isClaim(ticket) ? ticket.claim : null, createdAt: ticket.createdAt, lastMessageAt: ticket.lastMessageAt });
 // Customers never see internal notes, staff addresses or who a ticket is assigned to.
 const forCustomer = (ticket) => {
-  const { assignedTo, priority, ...rest } = summary(ticket);
-  return { ...rest, messages: ticket.messages.filter((message) => !message.internal).map(({ _id, from, author, body, at, files }) => ({ _id, from, author: from === "staff" ? "CAMX.lk" : author, body, at, files })) };
+  const { assignedTo, priority, claim, ...rest } = summary(ticket);
+  return { ...rest, claim: claim && { ...(claim.toObject?.() || claim), replacement: claim.replacement?.serial ? { serial: claim.replacement.serial } : undefined }, messages: ticket.messages.filter((message) => !message.internal).map(({ _id, from, author, body, at, files }) => ({ _id, from, author: from === "staff" ? "CAMX.lk" : author, body, at, files })) };
 };
 const forStaff = (ticket) => ({ ...summary(ticket), messages: ticket.messages, history: ticket.history });
 
@@ -54,10 +58,10 @@ function warrantyOf(order, item, unit) {
   return { warranty: until ? (until > new Date() ? "valid" : "ended") : "unknown", warrantyUntil: until };
 }
 
-export async function openTicket({ type, subject, message, customer, userEmail = null, order = null, item = null, serial = "", quantity = 1, reason, unit = null, session, announce = true }) {
+export async function openTicket({ type, subject, message, customer, userEmail = null, order = null, item = null, serial = "", quantity = 1, items, reason, unit = null, session, announce = true }) {
   const number = newNumber("T");
   const [ticket] = await Ticket.create([{
-    number, type, subject, customer, userEmail, orderId: order?.orderId || null,
+    number, type, subject, customer, userEmail, orderId: order?.orderId || null, ...(items ? { items } : {}),
     ...(item || serial ? { item: { productId: item?.productId || unit?.productId || "", variantSku: item?.variantSku || "", name: item?.name || unit?.productName || "", serial, quantity } } : {}),
     ...(["return", "warranty"].includes(type) ? { claim: { stage: "requested", reason, ...(type === "warranty" ? warrantyOf(order, item, unit) : {}) } } : {}),
     messages: [{ from: "customer", author: customer.name, body: message }], history: [{ event: "Opened", actorEmail: customer.email }],
@@ -159,7 +163,7 @@ export const listTickets = guard(async (req, res) => {
   const { status, type, q, mine } = req.query;
   const filter = { ...(TICKET_STATUS.includes(status) ? { status } : {}), ...(TICKET_TYPES.includes(type) ? { type } : {}), ...(mine === "true" ? { assignedTo: req.user.email } : {}) };
   if (typeof q === "string" && q.trim()) { const pattern = new RegExp(q.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"); filter.$or = ["number", "customer.email", "customer.name", "subject", "orderId", "claim.rma", "item.serial"].map((field) => ({ [field]: pattern })); }
-  const [entries, total, counts] = await Promise.all([Ticket.find(filter).select("-messages").sort({ lastMessageAt: -1 }).skip(skip).limit(limit), Ticket.countDocuments(filter), Ticket.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }])]);
+  const [entries, total, counts] = await Promise.all([Ticket.find(filter).select("-messages").sort(status === "open" ? { priority: 1, lastMessageAt: 1, _id: 1 } : { lastMessageAt: -1, _id: -1 }).skip(skip).limit(limit), Ticket.countDocuments(filter), Ticket.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }])]);
   return res.json({ entries: entries.map(summary), counts: Object.fromEntries(counts.map((row) => [row._id, row.count])), page, total, totalPages: Math.ceil(total / limit) });
 });
 export const listAgents = guard(async (req, res) => res.json(await User.find({ role: { $in: STAFF_ROLES.filter((role) => roleAllows(role, "support")) }, isBlocked: { $ne: true } }).distinct("email")));
@@ -178,13 +182,39 @@ export const updateTicket = guard(async (req, res) => {
   return res.json(forStaff(ticket));
 });
 
+// A replacement from our own shelves leaves stock and carries on with the warranty of the unit it replaces.
+async function handOver(ticket, { location = MAIN, serial = "" }, actorEmail, session) {
+  const { productId, variantSku = "", name } = ticket.item || {};
+  const product = productId ? await Product.findOne({ productId }).session(session) : null;
+  if (!product) throw fail(400, "This claim names no product of ours, so nothing can be taken from stock.");
+  const place = await needLocation(location);
+  const serials = readSerials(serial ? [serial] : []);
+  if (product.trackSerials && !serials.length) throw fail(400, "Enter the serial number of the replacement.");
+  const { parts } = await changeStock({ productId, variantSku, change: -1, location: place.code, reason: "warranty", session, actorEmail, reference: ticket.number, orderId: ticket.orderId });
+  await sellSerials({ serials, item: { productId, variantSku, name, locations: parts }, orderId: ticket.orderId || ticket.number, session, actorEmail });
+  if (serials.length) await SerialNumber.updateOne({ productId, serial: serials[0] }, { $set: { warrantyUntil: ticket.claim.warrantyUntil } }, { session });
+  if (ticket.item.serial) await SerialNumber.updateOne({ productId, serial: ticket.item.serial, status: "sold" }, { $set: { status: "faulty", location: place.code }, $push: { history: { status: "faulty", reference: ticket.number, actorEmail, at: new Date() } } }, { session });
+  ticket.claim.replacement = { serial: serials[0] || "", location: place.code };
+}
+
+// Answers staff send often, kept in one place so everyone gives the same one.
+export const readReplies = guard(async (req, res) => res.json((await Setting.findOne({ key: "store" }).select("supportReplies").lean())?.supportReplies || []));
+export const saveReplies = guard(async (req, res) => {
+  if (!Array.isArray(req.body.replies) || req.body.replies.length > 50) throw fail(400, "Up to 50 answers can be saved.");
+  const supportReplies = req.body.replies.map((entry) => ({ title: plain(entry?.title, 80), body: plain(entry?.body, 5000) }));
+  if (supportReplies.some((entry) => !entry.title || !entry.body)) throw fail(400, "Every answer needs a title and a text.");
+  await Setting.updateOne({ key: "store" }, { $set: { supportReplies } }, { upsert: true });
+  return res.json(supportReplies);
+});
+
 const NEXT = { requested: ["approved", "rejected"], approved: ["received", "rejected"], received: ["supplier", "done"], supplier: ["done"] };
 // Moves a return or warranty claim one step on and tells the customer.
 export const moveClaim = guard(async (req, res) => {
-  const { stage, resolution = "", restock = false } = req.body;
+  const { stage, resolution = "", restock = false, replacement } = req.body;
   const note = plain(req.body.note, 2000);
   if (["approved", "rejected"].includes(stage) && !can(req, "orders")) throw fail(403, "A manager has to decide on claims.");
   if (["approved", "rejected"].includes(stage) && note.length < 5) throw fail(400, stage === "approved" ? "Tell the customer how to send the item back." : "Tell the customer why.");
+  if (replacement && !can(req, "inventory")) throw fail(403, "A manager has to take the replacement out of stock.");
   if (stage === "done" && (!resolution || !RESOLUTIONS.includes(resolution))) throw fail(400, "Choose how it was solved.");
   let previous;
   const ticket = await change({ number: req.params.number }, async (entry, session) => {
@@ -193,6 +223,14 @@ export const moveClaim = guard(async (req, res) => {
     entry.claim.stage = stage;
     if (stage === "approved") entry.claim.rma = newNumber("RMA");
     if (stage === "done") entry.claim.resolution = resolution;
+    if (stage === "done" && resolution === "replaced" && replacement) await handOver(entry, replacement, req.user.email, session);
+    // Part of an order: only those items go back, and the order itself stays delivered.
+    if (stage === "received" && entry.items?.length && restock === true) {
+      const order = await Order.findOne({ orderId: entry.orderId }).session(session);
+      if (!order) throw fail(404, "The order was not found.");
+      await restockItems(order, entry.items.map(({ productId, variantSku, quantity }) => ({ productId, variantSku, quantity })), session, req.user.email, "returned");
+      await order.save({ session });
+    }
     if (["done", "rejected"].includes(stage)) entry.status = "resolved";
     else entry.status = stage === "approved" ? "waiting" : "open";
     entry.assignedTo ||= req.user.email;
@@ -202,7 +240,7 @@ export const moveClaim = guard(async (req, res) => {
     await mail(entry, `claim_${stage}`, { note: note || "-", rma: entry.claim.rma || "", resolution: { repaired: "It was repaired.", replaced: "It was replaced.", refunded: "The money is being refunded.", returned_unrepaired: "It was sent back without a repair." }[resolution] || "" }, session);
   });
   // Receiving a returned order also moves the order itself, with its stock.
-  if (ticket.type === "return" && stage === "received" && (await Order.findOne({ orderId: ticket.orderId }))?.status === "delivered") {
+  if (ticket.type === "return" && !ticket.items?.length && stage === "received" && (await Order.findOne({ orderId: ticket.orderId }))?.status === "delivered") {
     try { await returnOrderTransaction(ticket.orderId, req.user.email, { note: ticket.claim.rma, restock: restock === true }); }
     catch (error) { await Ticket.updateOne({ _id: ticket._id, "claim.stage": "received" }, { $set: { "claim.stage": previous } }); throw error; }
   }
@@ -210,8 +248,8 @@ export const moveClaim = guard(async (req, res) => {
 });
 
 // Used by the order page: the request, the ticket and its messages are saved together or not at all.
-export async function openReturn(order, reason, message, user, session) {
-  await openTicket({ type: "return", subject: `Return of order ${order.orderId}`, message, customer: { name: order.name, email: order.email, phone: order.phone }, userEmail: user.email.toLowerCase(), order, reason, session, announce: false });
+export async function openReturn(order, reason, message, user, session, items) {
+  await openTicket({ type: "return", subject: `Return of order ${order.orderId}`, message, customer: { name: order.name, email: order.email, phone: order.phone }, userEmail: user.email.toLowerCase(), order, items, reason, session, announce: false });
   await queueEmail({ ...orderEmail(order, "return_requested"), session });
 }
 export const rejectReturnTicket = (orderId, actorEmail) => Ticket.updateMany({ orderId, type: "return", "claim.stage": { $in: ["requested", "approved"] } }, { $set: { "claim.stage": "rejected", status: "resolved" }, $push: { history: { event: "Claim: rejected", actorEmail, at: new Date() } } });

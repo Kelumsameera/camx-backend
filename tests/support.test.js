@@ -115,6 +115,48 @@ describe("Support, warranty and returns", () => {
     assert.equal((await claim(number, "received", { restock: true })).status, 409);
   });
 
+  test("part of an order can come back while the rest stays with the customer", async () => {
+    const [kept, sent] = [await makeProduct({ stock: 5 }), await makeProduct({ stock: 5 })];
+    const { orderId } = (await checkout([{ productId: kept.productId, quantity: 1 }, { productId: sent.productId, quantity: 2 }], { email: "customer@test.lk" }, customer)).body.order;
+    for (const status of ["confirmed", "processing", "shipped", "delivered"]) await as("put", `/api/orders/${orderId}`, admin).send({ status });
+    const request = (items) => as("post", `/api/orders/${orderId}/return`, customer).send({ reason: "One does not work", category: "defective", items });
+    for (const items of [[], [{ productId: sent.productId, quantity: 3 }], [{ productId: "other", quantity: 1 }], [{ productId: sent.productId, quantity: 1 }, { productId: sent.productId, quantity: 1 }]]) assert.equal((await request(items)).status, 400);
+    assert.equal((await request([{ productId: sent.productId, quantity: 1 }])).status, 200);
+    const { number, items } = await Ticket.findOne({ orderId });
+    assert.deepEqual([items.length, items[0].name, items[0].quantity], [1, sent.name, 1]);
+    assert.equal((await claim(number, "approved")).status, 200);
+    assert.equal((await claim(number, "received", { restock: true })).status, 200);
+    assert.deepEqual([await stockOf(kept), await stockOf(sent), (await Order.findOne({ orderId })).status], [4, 4, "delivered"]);
+  });
+
+  test("a replacement leaves stock, is registered to the order and keeps the old warranty", async () => {
+    const product = await makeProduct({ stock: 3, trackSerials: true, warranty: { months: 12, type: "store" } });
+    const until = new Date("2099-01-01");
+    await SerialNumber.create([{ serial: "OLD-UNIT", productId: product.productId, productName: product.name, status: "sold", warrantyUntil: until }, { serial: "NEW-UNIT", productId: product.productId, productName: product.name }, { serial: "SOLD-UNIT", productId: product.productId, productName: product.name, status: "sold" }]);
+    const { number } = (await ask({ type: "warranty", serial: "OLD-UNIT", reason: "defective", message: "It no longer turns on." })).body;
+    for (const stage of ["approved", "received"]) assert.equal((await claim(number, stage)).status, 200);
+    const replace = (replacement) => claim(number, "done", { resolution: "replaced", replacement });
+    assert.equal((await claim(number, "done", { resolution: "replaced", replacement: { serial: "NEW-UNIT" } }, support)).status, 403);
+    assert.equal((await replace({})).status, 400, "a serial number is needed");
+    assert.equal((await replace({ serial: "SOLD-UNIT" })).status, 409);
+    assert.equal(await stockOf(product), 3);
+    const done = await replace({ serial: "new-unit" });
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    assert.equal(done.body.claim.replacement.serial, "NEW-UNIT");
+    const units = Object.fromEntries((await SerialNumber.find({ productId: product.productId })).map((unit) => [unit.serial, unit]));
+    assert.deepEqual([units["OLD-UNIT"].status, units["NEW-UNIT"].status, units["NEW-UNIT"].warrantyUntil.getTime(), await stockOf(product)], ["faulty", "sold", until.getTime(), 2]);
+  });
+
+  test("saved answers are read by support and changed by managers", async () => {
+    const replies = [{ title: "Reset", body: "Hold the button.\nWait." }];
+    const save = (session, body) => as("put", "/api/support/replies", session).send(body);
+    assert.equal((await save(support, { replies })).status, 403);
+    assert.equal((await save(admin, { replies: [{ title: "", body: "x" }] })).status, 400);
+    assert.equal((await save(admin, { replies })).status, 200);
+    assert.deepEqual((await as("get", "/api/support/replies", support)).body, replies);
+    assert.equal((await as("get", "/api/support/replies", customer)).status, 403);
+  });
+
   test("deleting an account removes its tickets and files", async () => {
     const leaving = await register("leaving@test.lk");
     const { number } = (await ask({ name: "Leaving" }, leaving)).body;

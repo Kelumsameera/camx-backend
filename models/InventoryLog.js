@@ -6,7 +6,7 @@ const inventoryLogSchema = new mongoose.Schema(
     productName: String,
     variantSku: { type: String, default: "" },
     change: { type: Number, required: true },
-    reason: { type: String, enum: ["order", "cancelled", "returned", "refunded", "adjustment", "created", "bundle", "preorder", "received", "damaged", "supplier_return", "transfer_out", "transfer_in"], required: true },
+    reason: { type: String, enum: ["order", "cancelled", "returned", "refunded", "adjustment", "created", "bundle", "preorder", "received", "damaged", "supplier_return", "warranty", "transfer_out", "transfer_in"], required: true },
     orderId: { type: String, default: null },
     reference: { type: String, default: "" },
     location: { type: String, default: "main" },

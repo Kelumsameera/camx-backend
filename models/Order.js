@@ -188,7 +188,7 @@ const orderSchema = new mongoose.Schema(
     refundReserved: { type: Number, default: 0, min: 0 }, // Requested, approved and completed refunds together.
     refundedAmount: { type: Number, default: 0, min: 0 },
     returnRequest: {
-      type: new mongoose.Schema({ reason: { type: String, maxlength: 500 }, status: { type: String, enum: ["Requested", "Approved", "Rejected"], default: "Requested" }, requestedAt: { type: Date, default: Date.now }, resolvedAt: Date }, { _id: false }),
+      type: new mongoose.Schema({ reason: { type: String, maxlength: 500 }, status: { type: String, enum: ["Requested", "Approved", "Rejected"], default: "Requested" }, items: { type: [{ _id: false, productId: String, variantSku: String, quantity: Number }], default: undefined }, requestedAt: { type: Date, default: Date.now }, resolvedAt: Date }, { _id: false }),
       default: undefined,
     },
 
