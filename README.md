@@ -1,4 +1,42 @@
-# camx-backend
+# CAMX Backend
+
+Express 5 + MongoDB API for CAMX e-commerce, including customers, products, orders, reviews, analytics, categories, contact enquiries and payment integration.
+
+## Tech stack
+
+Node.js, Express, Mongoose, JWT authentication, Helmet, rate limiting, Nodemailer and MongoDB.
+
+## Setup
+
+```bash
+npm install
+cp .env.example .env
+# Configure the required values in .env
+npm start
+```
+
+The server uses `PORT` from the environment, defaulting to **5000**. The `start` script now runs `node index.js`; use `npm run dev` for the `nodemon` development watcher. Confirm the host's existing start command before deploying.
+
+The API base URL for local development is typically `http://localhost:5000/api`.
+
+## Main route groups
+
+| Route prefix | Description |
+| --- | --- |
+| `/api/users` | Register, login, profile, password reset and admin accounts |
+| `/api/products` | Product catalogue and administration |
+| `/api/orders` | Cart/checkout and order management |
+| `/api/reviews` | Product reviews |
+| `/api/analytics` | Analytics |
+| `/api/contacts` | Contact enquiries |
+| `/api/categories` | Categories |
+| `/api/payments` | Payment integration |
+
+See the route files under `routes/` for exact methods, permission guards and request shapes.
+
+## Environment configuration
+
+Use `.env.example` as a guide for `PORT`, `MONGO_URI`, `SECRET_KEY`, `CORS_ALLOWED_ORIGINS`, email configuration and payment integration values. Never commit real credentials. Only enable payment providers and gateways after verifying current business requirements and provider credentials.
 
 ## Transactional checkout and cancellation
 
@@ -32,64 +70,6 @@ Copy variable names from `.env.example`. Bank Transfer checkout stays unavailabl
 - A unique partial index on `bankTransfer.transferReference` protects duplicate submissions. Ensure this index exists before enabling transfers in an environment with automatic index creation disabled. No existing orders are migrated by this change; legacy transfers without details require separate reconciliation.
 - Rejected transfers remain unpaid. Stock release/cancellation is addressed separately in the inventory stage.
 
-This backend runs on port `5000` by default and serves the CAMX product, order, and authentication APIs.
-
-## Local setup
-
-1. Install dependencies:
-   ```bash
-   npm install
-   ```
-2. Create a `.env` file with:
-   ```env
-   MONGO_URI=<your-mongodb-connection-string>
-   SECRET_KEY=<your-jwt-secret>
-   PORT=5000
-   ```
-3. Start the server:
-   ```bash
-   npm start
-   ```
-
-## API base URL
-
-`http://localhost:5000`
-
-
-A Node.js/MongoDB backend for the CAMX e-commerce application. It provides product management, user auth, order checkout, admin analytics, and order exports.
-
-## Run
-
-1. Install dependencies:
-   ```bash
-   npm install
-   ```
-2. Create a `.env` file with:
-   ```env
-   MONGO_URI=<your-mongodb-connection-string>
-   SECRET_KEY=<your-jwt-secret>
-   ```
-3. Start the server:
-   ```bash
-   npm start
-   ```
-
-## Core routes
-
-- `POST /api/users` — create user
-- `POST /api/users/login` — login and receive JWT
-- `GET /api/products` — list available products
-- `POST /api/products` — create product (admin only)
-- `GET /api/products/:productId` — get product details
-- `PUT /api/products/:productId` — update product (admin only)
-- `DELETE /api/products/:productId` — delete product (admin only)
-- `POST /api/orders/checkout` — place an order
-- `GET /api/orders` — list orders (admin sees all, customers see own orders)
-- `GET /api/orders/:orderId` — get order details
-- `GET /api/orders/analytics/sales` — sales analytics (admin only)
-- `GET /api/orders/download` — download orders CSV (admin only)
-
-
 ### Order totals and collected revenue
 Prices, POS discounts (0–100%, up to two decimal places) and delivery are computed on the server in integer cents. POS receipts use saved order totals. POST `/api/orders/quote` previews current stock, prices and configured delivery; checkout `expectedTotal` rejects a changed quote without deducting inventory. Client shipping and absolute discount claims have no effect. Configure delivery via `SHIPPING_FLAT_RATE`, optional `SHIPPING_DISTRICT_RATES` JSON and `SHIPPING_FREE_THRESHOLD`. Unset rates preserve free delivery; baskets consisting entirely of free-delivery products remain free.
 
@@ -109,3 +89,10 @@ Authenticated requests require an active database account and use its current ro
 
 GitHub workflows run the tests against a temporary MongoDB; the frontend also runs lint and build.
 
+## Related repositories
+
+- [CAMX frontend](https://github.com/Kelumsameera/camxfrontend)
+- [CAMX earlier frontend](https://github.com/Kelumsameera/camx_frontend)
+- [CAMX web experience](https://github.com/Kelumsameera/camx-lk)
+
+The frontend repositories overlap in purpose but are not identical. Verify which deployment uses which repository before archiving or consolidating them.
