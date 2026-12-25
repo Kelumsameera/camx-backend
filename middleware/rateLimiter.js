@@ -1,4 +1,4 @@
-import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import { isIP } from "node:net";
 import { safeEqual } from "../utils/secrets.js";
 

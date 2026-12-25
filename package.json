@@ -22,6 +22,7 @@
     "start": "node index.js",
     "dev": "nodemon index.js",
     "test": "node scripts/test.mjs",
+    "check:env": "node scripts/check-env.mjs",
     "db:local": "node scripts/local-db.mjs",
     "db:seed": "node scripts/seed.mjs",
     "db:migrate": "node scripts/migrate.mjs",
@@ -41,7 +42,7 @@
   "homepage": "https://github.com/Kelumsameera/camx-backend#readme",
   "allowScripts": {
     "bcrypt@6.0.0": true,
-    "protobufjs@7.6.5": true
+    "protobufjs@7.6.6": true
   },
   "devDependencies": {
     "nodemon": "^3.1.14",

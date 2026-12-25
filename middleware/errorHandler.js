@@ -8,7 +8,9 @@ export function errorHandler(err, req, res, next) {
   const requestId = req.headers["x-request-id"] || `req-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 
   // Log detailed error securely on server
-  logger.error(`Request Error [${req.method} ${req.originalUrl}] - Status: ${statusCode}`, err, {
+  // The query is left out: links to tickets and quotations carry their secret there.
+  const log = (...entry) => (statusCode >= 500 ? logger.error(...entry) : logger.warn(entry[0], { errorMessage: err.message, ...entry[2] }));
+  log(`Request Error [${req.method} ${req.originalUrl.split("?")[0]}] - Status: ${statusCode}`, err, {
     requestId,
     ip: req.ip,
     userEmail: req.user?.email,
