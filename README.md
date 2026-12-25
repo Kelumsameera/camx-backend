@@ -37,13 +37,14 @@ The API base URL for local development is typically `http://localhost:5000/api`.
 | `/api/support` | Tickets, warranty claims and returns |
 | `/api/inventory`, `/api/purchasing`, `/api/pos` | Stock, purchase orders and tills |
 | `/api/emails` | Email queue and templates |
-| `/api/settings` | Shop settings |
+| `/api/settings` | Shop and business settings |
+| `/api/builder` | PC builder and its compatibility checks (`utils/pcRules.js`) |
 
 See the route files under `routes/` for exact methods, permission guards and request shapes.
 
 ## Environment configuration
 
-`.env.example` explains every variable. `npm run check:env` lists what a server still needs, without printing any value. Never commit real credentials. Only enable payment providers and gateways after verifying current business requirements and provider credentials.
+`.env.example` explains every variable. `npm run check:env` lists what a server still needs, without printing any value. `npm run check:mail` signs in to the mail server and sends nothing. Never commit real credentials. Only enable payment providers and gateways after verifying current business requirements and provider credentials.
 
 ## Transactional checkout and cancellation
 
@@ -94,6 +95,8 @@ Specification `featureData` supports safe HTML tables and structured JSON featur
 **Sessions.** Signing in sets an `HttpOnly` cookie with a random secret; the database keeps only its hash. Every change also needs the `X-XSRF-TOKEN` header with the value of the readable `XSRF-TOKEN` cookie. Secrets rotate, and reuse of an old one ends the session. Roles and blocks are read from the database on every request. Password changes, resets and blocks end other sessions at once.
 
 **Staff.** Roles are listed in `config/permissions.js`. In production staff must use two-step sign-in, and sensitive changes ask for the password again after 15 minutes. Google sign-in only ever creates or opens customer accounts.
+
+**Branches.** `Product.stock` is the total of all locations. Only what is away from the main store is recorded in `stockElsewhere`, so older data needs no change. Use `utils/stock.js` for every stock change; it keeps both figures and the movement history together.
 
 **Email.** Messages are stored in the database first and sent by a worker, so a restart loses nothing. Failed messages are retried and can be sent again from the admin pages. In development they are written to `.mail/` instead of being sent.
 
