@@ -18,6 +18,7 @@ const settingSchema = new mongoose.Schema(
       freeThreshold: { type: Number, min: 0, default: null },
       districtRates: { type: Map, of: Number },
     },
+    receipt: { width: { type: Number, enum: [58, 80] }, header: { type: String, maxlength: 600 }, footer: { type: String, maxlength: 600 }, showBarcode: Boolean },
     facebook: text(300),
     instagram: text(300),
     youtube: text(300),

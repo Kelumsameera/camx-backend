@@ -27,6 +27,7 @@ import categoryRouter from "./routes/categoryRouter.js";
 import { couponRouter, settingsRouter, newsletterRouter, logRouter } from "./routes/storeRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
 import contentRouter from "./routes/contentRoutes.js";
+import { inventoryRouter, purchasingRouter, tillRouter } from "./routes/stockRoutes.js";
 import quoteRouter from "./routes/quoteRoutes.js";
 import { sendStockAlerts } from "./controllers/catalogueController.js";
 import emailRouter from "./routes/emailRouter.js";
@@ -112,6 +113,9 @@ app.use("/api/settings", settingsRouter);
 app.use("/api/newsletter", newsletterRouter);
 app.use("/api/logs", logRouter);
 app.use("/api/emails", emailRouter);
+app.use("/api/purchasing", purchasingRouter);
+app.use("/api/inventory", inventoryRouter);
+app.use("/api/pos", tillRouter);
 app.use("/api/quotes", quoteRouter);
 app.use("/api/content", contentRouter);
 

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import logger from "./logger.js";
 
 export const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
@@ -13,3 +14,6 @@ export const guard = (work, duplicate = "This was already saved.") => async (req
     return res.status(500).json({ success: false, message: "Unable to complete this request." });
   }
 };
+
+// Short numbers people can read out, such as PO-261225-9F3A1C.
+export const newNumber = (prefix) => `${prefix}-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;

@@ -69,7 +69,7 @@ export async function quoteOrder(req, res) {
 export async function checkoutOrder(req, res) {
   const isPOS = req.checkoutChannel === "pos";
   const paymentMethod = req.body.paymentMethod === undefined ? (isPOS ? "CASH" : "COD") : req.body.paymentMethod;
-  const allowedMethods = isPOS ? ["CASH"] : ["COD", "BANK_TRANSFER", ...(payhereConfig() ? ["CARD"] : [])];
+  const allowedMethods = isPOS ? ["CASH", "CARD"] : ["COD", "BANK_TRANSFER", ...(payhereConfig() ? ["CARD"] : [])];
   if (!allowedMethods.includes(paymentMethod)) return res.status(400).json({ success: false, message: "Unsupported payment method. Allowed methods: " + allowedMethods.join(", ") + "." });
   let bankTransfer;
   if (paymentMethod === "BANK_TRANSFER") {

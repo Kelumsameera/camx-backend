@@ -4,7 +4,7 @@ import mongoose from "mongoose";
 const schema = new mongoose.Schema(
   {
     orderId: { type: String, required: true, index: true },
-    provider: { type: String, enum: ["payhere", "bank_transfer", "cod", "cash", "manual"], required: true },
+    provider: { type: String, enum: ["payhere", "bank_transfer", "cod", "cash", "card_terminal", "manual"], required: true },
     kind: { type: String, enum: ["payment", "refund", "chargeback", "notice"], required: true },
     // "unexpected": money arrived for an order that could not take it, so staff must send it back.
     status: { type: String, enum: ["completed", "pending", "failed", "cancelled", "unexpected"], required: true },

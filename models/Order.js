@@ -27,6 +27,8 @@ const orderItemSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
+    serials: { type: [String], default: undefined },
+    warrantyMonths: { type: Number, default: null }, // What was promised when it was sold.
     preorder: { type: Boolean, default: false }, // Sold before it was in stock; stock is taken when it is prepared.
     restockedQuantity: { type: Number, default: 0, min: 0 },
     image: {
@@ -61,6 +63,7 @@ const orderSchema = new mongoose.Schema(
     cancelledBy: { type: String },
     cancelledAt: { type: Date },
     paidAt: { type: Date },
+    tillSession: { type: mongoose.Schema.Types.ObjectId, ref: "CashierSession", default: null, index: true },
     paymentAudit: [{ actorEmail: String, reason: String, verifiedAmount: Number, at: Date }],
 
     // USER (Online Orders)

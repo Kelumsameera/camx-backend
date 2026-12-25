@@ -9,6 +9,8 @@ import { notifyLowStock, notifyOrder } from "./mailer.js";
 import { shippingConfig } from "./shipping.js";
 import Coupon from "../models/Coupon.js";
 import PaymentTransaction from "../models/PaymentTransaction.js";
+import CashierSession from "../models/CashierSession.js";
+import { readSerials, returnSerials, sellSerials } from "./serials.js";
 import { moveStock } from "./stock.js";
 import { takesPreorder } from "./productExtras.js";
 import { allowedTransitions } from "./orderStatus.js";
@@ -62,6 +64,7 @@ export function prepareCheckout(req, paymentMethod, bankTransfer) {
   if (!process.env.SECRET_KEY) throw new OrderError(503, "Checkout is temporarily unavailable.");
   const scope = crypto.createHmac("sha256", process.env.SECRET_KEY).update(`${channel}:${identity}`).digest("hex");
   const items = normalizeItems(req.body.items);
+  const serials = Object.fromEntries(channel === "pos" ? req.body.items.filter((item) => item.serials?.length).map((item) => [`${item.productId}|${item.variantSku || ""}`, readSerials(item.serials)]) : []);
   const text = (value, fallback = "") => {
     if (value === undefined || value === null) return fallback;
     if (typeof value !== "string" || value.length > 2000) throw new OrderError(400, "Invalid customer details.");
@@ -90,8 +93,8 @@ export function prepareCheckout(req, paymentMethod, bankTransfer) {
     if (!isValidEmail(req.body.email)) throw new OrderError(400, "Please provide a valid email address.");
     if (!/^\+?[\d\s()-]{9,20}$/.test(customer.phone)) throw new OrderError(400, "Please provide a valid phone number.");
   }
-  const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ items, customer, paymentMethod, discountPercent, expectedTotal, ...(couponCode ? { couponCode } : {}), bankTransfer: bankTransfer ? { transferReference: bankTransfer.transferReference, transferDate: bankTransfer.transferDate, transferredAmount: bankTransfer.transferredAmount, proofName: bankTransfer.proofName } : null })).digest("hex");
-  return { key, scope, fingerprint, items, customer, discountPercent, couponCode, expectedTotal, paymentMethod, bankTransfer, isPOS: channel === "pos", userEmail: req.user?.email?.toLowerCase() || null };
+  const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ items, ...(Object.keys(serials).length ? { serials } : {}), customer, paymentMethod, discountPercent, expectedTotal, ...(couponCode ? { couponCode } : {}), bankTransfer: bankTransfer ? { transferReference: bankTransfer.transferReference, transferDate: bankTransfer.transferDate, transferredAmount: bankTransfer.transferredAmount, proofName: bankTransfer.proofName } : null })).digest("hex");
+  return { key, scope, fingerprint, items, serials, customer, discountPercent, couponCode, expectedTotal, paymentMethod, bankTransfer, isPOS: channel === "pos", userEmail: req.user?.email?.toLowerCase() || null };
 }
 
 function replay(order, checkout) {
@@ -119,6 +122,7 @@ export async function createOrderTransaction(checkout) {
       const movements = [];
       const crossed = [];
       const pricedProducts = [];
+      const tracked = new Set();
       const items = [];
       for (const item of checkout.items) {
         const line = resolveLine(await Product.findOne({ productId: item.productId }, null, { session }), item);
@@ -133,18 +137,32 @@ export async function createOrderTransaction(checkout) {
         if (!line.preorder && product.stock <= level && product.stock + item.quantity > level) crossed.push({ name: product.name, stock: product.stock });
         if (!line.preorder) movements.push({ productId: item.productId, productName: product.name, variantSku: line.variantSku, change: -item.quantity, reason: "order", actorEmail: checkout.userEmail });
         if (product.stock === 0 && !product.preorder?.enabled) await Product.updateOne({ productId: item.productId }, { $set: { isAvailable: false } }, { session });
+        if (product.trackSerials) tracked.add(product.productId);
         const price = checkout.agreed ? checkout.agreed.prices[`${item.productId}|${line.variantSku}`] : line.price;
         if (!Number.isFinite(price) || price < 0) throw new OrderError(409, "Product pricing is unavailable.");
         pricedProducts.push({ price, quantity: item.quantity, shippingOptions: product.shippingOptions });
-        items.push({ productId: product.productId, name: product.name, variantSku: line.variantSku, variantName: line.variantName, quantity: item.quantity, unitPrice: price, image: line.image, preorder: line.preorder });
+        items.push({ productId: product.productId, name: product.name, variantSku: line.variantSku, variantName: line.variantName, quantity: item.quantity, unitPrice: price, image: line.image, preorder: line.preorder, warrantyMonths: product.warranty?.months || null });
+      }
+      if (checkout.isPOS) for (const item of items) {
+        const wanted = checkout.serials?.[`${item.productId}|${item.variantSku}`] || [];
+        if ((wanted.length || tracked.has(item.productId)) && wanted.length !== item.quantity) throw new OrderError(400, `Scan ${item.quantity} serial number${item.quantity === 1 ? "" : "s"} for ${item.name}.`);
+        if (wanted.length) item.serials = wanted;
       }
       const subtotalCents = pricedProducts.reduce((sum, product) => sum + cents(product.price, "Product price", 409) * product.quantity, 0);
       const coupon = await resolveCoupon(checkout.couponCode, subtotalCents, { session, emails: [checkout.userEmail, checkout.customer.email], redeem: true });
       const financials = calculateFinancials(pricedProducts, checkout.agreed ? { shipping: { flatRate: checkout.agreed.delivery }, couponCents: cents(checkout.agreed.discount), district: checkout.customer.district } : { shipping, couponCents: coupon?.discountCents || 0, isPOS: checkout.isPOS, district: checkout.customer.district, discountPercent: checkout.discountPercent });
       if (checkout.expectedTotal !== undefined && cents(checkout.expectedTotal) !== cents(financials.total)) throw new OrderError(409, "Prices or delivery charges changed. Refresh your order quote before paying.");
       if (checkout.bankTransfer && cents(checkout.bankTransfer.transferredAmount) !== cents(financials.total)) throw new OrderError(400, "Transferred amount must match the server-calculated order total.");
+      const orderId = `ORD-${crypto.randomUUID()}`;
+      let till = null;
+      if (checkout.isPOS) {
+        // Counted in the same transaction as the sale, so closing the till and selling can never miss each other.
+        till = await CashierSession.findOneAndUpdate({ cashierEmail: checkout.userEmail, status: "open" }, { $inc: { sales: 1, [checkout.paymentMethod === "CARD" ? "cardCents" : "cashCents"]: cents(financials.total) } }, { session, returnDocument: "after" });
+        if (!till) throw new OrderError(409, "Open your till before selling.");
+        for (const item of items) if (item.serials) await sellSerials({ serials: item.serials, item, orderId, session, actorEmail: checkout.userEmail });
+      }
       const order = new Order({
-        orderId: `ORD-${crypto.randomUUID()}`,
+        orderId, tillSession: till?._id || null,
         ...identity, requestFingerprint: checkout.fingerprint,
         ...checkout.customer, userEmail: checkout.userEmail,
         paymentMethod: checkout.paymentMethod, bankTransfer: checkout.bankTransfer,
@@ -155,7 +173,7 @@ export async function createOrderTransaction(checkout) {
       await order.save({ session });
       await InventoryLog.insertMany(movements.map((entry) => ({ ...entry, orderId: order.orderId })), { session });
       if (!checkout.isPOS) await notifyOrder(order, session);
-      else await PaymentTransaction.create([{ orderId: order.orderId, provider: "cash", kind: "payment", status: "completed", amount: order.total, actorEmail: checkout.userEmail, eventKey: `cash:${order.orderId}` }], { session });
+      else await PaymentTransaction.create([{ orderId: order.orderId, provider: checkout.paymentMethod === "CARD" ? "card_terminal" : "cash", kind: "payment", status: "completed", amount: order.total, actorEmail: checkout.userEmail, eventKey: `till:${order.orderId}` }], { session });
       result = { order, replayed: false };
       lowStock = crossed;
     }, transactionOptions);
@@ -193,6 +211,7 @@ export async function restockItems(order, lines, session, actorEmail, reason = "
     if (update.matchedCount !== 1) throw new OrderError(409, "An order product no longer exists. Inventory reconciliation is required.");
     await InventoryLog.create([{ productId: item.productId, productName: item.name, variantSku: item.variantSku || "", change: line.quantity, reason, orderId: order.orderId, actorEmail }], { session });
     item.restockedQuantity = (item.restockedQuantity || 0) + line.quantity;
+    if (item.serials?.length && item.restockedQuantity >= item.quantity) await returnSerials(order, item, session, actorEmail);
   }
   order.stockRestored = order.items.every((item) => (item.restockedQuantity || 0) >= item.quantity);
 }
