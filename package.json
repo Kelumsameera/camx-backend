@@ -1,6 +1,6 @@
 {
   "dependencies": {
-    "@google-analytics/data": "^6.0.0",
+    "@google-analytics/data": "^7.4.1",
     "axios": "^1.16.1",
     "bcrypt": "^6.0.0",
     "cors": "^2.8.6",
@@ -20,7 +20,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "dev": "nodemon index.js",
+    "dev": "node --watch index.js",
     "test": "node scripts/test.mjs",
     "check:env": "node scripts/check-env.mjs",
     "db:local": "node scripts/local-db.mjs",
@@ -45,7 +45,6 @@
     "protobufjs@7.6.6": true
   },
   "devDependencies": {
-    "nodemon": "^3.1.14",
     "supertest": "^7.2.2"
   },
   "engines": {
