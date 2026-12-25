@@ -1,3 +1,4 @@
+import builderRouter from "./routes/builderRoutes.js";
 import { connectionOptions, resolveDatabase } from "./config/database.js";
 import { validateServerConfig } from "./utils/serverConfig.js";
 import { watchOperations } from "./utils/storeSettings.js";
@@ -120,6 +121,7 @@ app.use("/api/inventory", inventoryRouter);
 app.use("/api/pos", tillRouter);
 app.use("/api/support", supportRouter);
 app.use("/api/quotes", quoteRouter);
+app.use("/api/builder", builderRouter);
 app.use("/api/content", contentRouter);
 
 // Health check / root route

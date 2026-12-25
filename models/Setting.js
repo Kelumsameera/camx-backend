@@ -21,6 +21,7 @@ const settingSchema = new mongoose.Schema(
     receipt: { width: { type: Number, enum: [58, 80] }, header: { type: String, maxlength: 600 }, footer: { type: String, maxlength: 600 }, showBarcode: Boolean },
     business: { legalName: text(150), registrationNumber: text(60), taxNumber: text(60), invoiceNote: text(1000) }, // Printed on invoices.
     operations: { alertEmail: text(254), returnDays: { type: Number, min: 0, max: 365 } }, // Never public.
+    pcBuilder: { enabled: { type: Boolean, default: false }, slots: { type: Map, of: [{ type: mongoose.Schema.Types.ObjectId, ref: "Category" }] } }, // Which categories hold which PC part.
     marketing: { ga4: text(20), googleAds: text(20), googleAdsPurchase: text(60), metaPixel: text(20), googleVerification: text(100), metaVerification: text(100) },
     facebook: text(300),
     instagram: text(300),

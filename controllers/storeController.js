@@ -13,7 +13,7 @@ const URL_FIELDS = ["facebook", "instagram", "youtube", "linkedin"];
 
 function publicSettings(setting) {
   const shipping = setting?.shipping?.flatRate === undefined ? null : { flatRate: setting.shipping.flatRate, freeThreshold: setting.shipping.freeThreshold ?? null, districtRates: Object.fromEntries(setting.shipping.districtRates || []) };
-  return { ...Object.fromEntries([...TEXT_FIELDS, "promoLink", ...URL_FIELDS].map((field) => [field, setting?.[field] || ""])), shipping, marketing: Object.fromEntries(Object.keys(MARKETING).map((name) => [name, setting?.marketing?.[name] || ""])) };
+  return { ...Object.fromEntries([...TEXT_FIELDS, "promoLink", ...URL_FIELDS].map((field) => [field, setting?.[field] || ""])), shipping, pcBuilder: Boolean(setting?.pcBuilder?.enabled), marketing: Object.fromEntries(Object.keys(MARKETING).map((name) => [name, setting?.marketing?.[name] || ""])) };
 }
 
 export async function getSettings(req, res) {

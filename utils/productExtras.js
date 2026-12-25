@@ -19,8 +19,10 @@ export function readExtras(body) {
     }),
     videos: rows(body.videos, 6, (url) => {
       if (!url) return null;
+      // Uploaded to the shop's own Cloudinary library, or a YouTube video.
+      if (typeof url === "string" && url.length <= 500 && /^https:\/\/res\.cloudinary\.com\/[\w-]+\/video\/upload\/[\w\-./%]+\.(mp4|webm|mov)$/i.test(url)) return url;
       const id = /^https:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/|embed\/)|youtu\.be\/)([\w-]{11})(?:[?&#].*)?$/.exec(url)?.[1];
-      if (!id) throw fail(400, "Videos must be YouTube addresses.");
+      if (!id) throw fail(400, "Videos must be uploaded here or be YouTube addresses.");
       return id;
     }),
     accessories: ids(body.accessories), boughtTogether: ids(body.boughtTogether),

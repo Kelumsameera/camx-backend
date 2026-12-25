@@ -105,7 +105,7 @@ const productSchema = new mongoose.Schema(
     warranty: { months: { type: Number, default: null }, type: { type: String, default: "" }, note: { type: String, default: "" } },
     condition: { type: String, enum: ["", "new", "open_box", "refurbished", "used"], default: "" }, // Empty: not stated.
     compatibility: [{ _id: false, item: String, status: { type: String, enum: ["yes", "no", "unknown"], default: "unknown" }, note: String }],
-    videos: [String], // YouTube video IDs
+    videos: [String], // YouTube video IDs, or addresses in the shop's Cloudinary library
     documents: [{ _id: false, title: String, url: String }],
     accessories: [String],
     boughtTogether: [String],

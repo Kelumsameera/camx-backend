@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import ContentEntry from "../models/ContentEntry.js";
 import ContentRevision from "../models/ContentRevision.js";
 import MediaAsset from "../models/MediaAsset.js";
+import Product from "../models/Product.js";
 import { parsePagination } from "../middleware/validate.js";
 import { cleanContent, CONTENT_KEYS, ContentError, visibleContent } from "../utils/contentSchema.js";
 import { hmac, safeEqual } from "../utils/secrets.js";
@@ -101,14 +102,16 @@ export const rollback = guard(async (req, res) => {
 
 export const listMedia = guard(async (req, res) => {
   const { page, limit, skip } = parsePagination(req, 40, 100);
-  const [items, total] = await Promise.all([MediaAsset.find().sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit), MediaAsset.countDocuments()]);
+  const filter = req.query.kind === "video" ? { kind: "video" } : { kind: { $ne: "video" } };
+  const [items, total] = await Promise.all([MediaAsset.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit), MediaAsset.countDocuments(filter)]);
   return res.json({ items, page, total, totalPages: Math.ceil(total / limit) });
 });
 export const addMedia = guard(async (req, res) => {
   const { url, alt = "", width, height, bytes } = req.body;
   if (typeof url !== "string" || url.length > 500 || !/^https:\/\/[^\s"'<>\\]+$/i.test(url)) throw fail(400, "Images need an https:// address.");
   const size = (value) => (Number.isSafeInteger(value) && value > 0 ? value : undefined);
-  const asset = await MediaAsset.findOneAndUpdate({ url }, { $set: { alt: sanitizeText(String(alt)).slice(0, 200) }, $setOnInsert: { url, width: size(width), height: size(height), bytes: size(bytes), uploadedBy: req.user.email } }, { upsert: true, returnDocument: "after" });
+  const kind = /^https:\/\/res\.cloudinary\.com\/[\w-]+\/video\//i.test(url) ? "video" : "image";
+  const asset = await MediaAsset.findOneAndUpdate({ url }, { $set: { alt: sanitizeText(String(alt)).slice(0, 200) }, $setOnInsert: { url, kind, width: size(width), height: size(height), bytes: size(bytes), uploadedBy: req.user.email } }, { upsert: true, returnDocument: "after" });
   return res.status(201).json(asset);
 });
 export const removeMedia = guard(async (req, res) => {
@@ -116,6 +119,7 @@ export const removeMedia = guard(async (req, res) => {
   if (!asset) throw fail(404, "Image not found.");
   const used = (await ContentEntry.find().lean()).filter((entry) => JSON.stringify([entry.draft, entry.published]).includes(JSON.stringify(asset.url))).map((entry) => entry.key);
   if (used.length) throw new ContentError("Still in use", used.join(", "));
+  if (await Product.exists({ $or: [{ images: asset.url }, { videos: asset.url }, { "variants.image": asset.url }] })) throw new ContentError("Still in use", "a product");
   await asset.deleteOne();
   return res.json({ success: true });
 });
