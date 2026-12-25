@@ -1,7 +1,14 @@
 import mongoose from "mongoose";
 import crypto from "node:crypto";
+import { isValidEmail } from "../middleware/validate.js";
 import Order from "../models/Order.js";
 import Product from "../models/Product.js";
+import { resolveCoupon, normalizeCouponCode } from "./coupons.js";
+import InventoryLog from "../models/InventoryLog.js";
+import { notifyLowStock } from "./mailer.js";
+import { shippingConfig } from "./shipping.js";
+import Coupon from "../models/Coupon.js";
+import { allowedTransitions } from "./orderStatus.js";
 import { calculateFinancials, cents, discountPercentage } from "./orderFinancials.js";
 
 export function normalizeItems(rawItems) {
@@ -9,12 +16,29 @@ export function normalizeItems(rawItems) {
   const quantities = new Map();
   for (const item of rawItems) {
     if (!item || typeof item.productId !== "string" || !item.productId.trim() || item.productId.length > 150 || !Number.isSafeInteger(item.quantity) || item.quantity <= 0) throw new OrderError(400, "Each item requires a product ID and a positive integer quantity.");
-    const id = item.productId.trim();
+    if (item.variantSku !== undefined && (typeof item.variantSku !== "string" || item.variantSku.length > 60)) throw new OrderError(400, "Invalid product option.");
+    const id = JSON.stringify([item.productId.trim(), item.variantSku?.trim() || ""]);
     const quantity = (quantities.get(id) || 0) + item.quantity;
     if (!Number.isSafeInteger(quantity)) throw new OrderError(400, "Invalid item quantity.");
     quantities.set(id, quantity);
   }
-  return [...quantities].sort(([a], [b]) => a.localeCompare(b)).map(([productId, quantity]) => ({ productId, quantity }));
+  return [...quantities].sort(([a], [b]) => a.localeCompare(b)).map(([id, quantity]) => {
+    const [productId, variantSku] = JSON.parse(id);
+    return { productId, quantity, ...(variantSku ? { variantSku } : {}) };
+  });
+}
+
+// The price and stock that apply to a cart line, or an OrderError explaining why it cannot be bought.
+export function resolveLine(product, item) {
+  const unavailable = () => { throw new OrderError(400, `Product unavailable or insufficient stock: ${product?.name || item.productId}.`); };
+  if (!product || product.isAvailable === false || product.isPublished === false) unavailable();
+  let source = product;
+  if (product.variants?.length) {
+    source = product.variants.find((variant) => variant.sku === item.variantSku);
+    if (!source) throw new OrderError(400, `Please choose an option for ${product.name}.`);
+  } else if (item.variantSku) throw new OrderError(400, `That option of ${product.name} is no longer available.`);
+  if (source.stock < item.quantity) unavailable();
+  return { price: Number(source.price), variantSku: item.variantSku || "", variantName: item.variantSku ? source.name : "", image: source.image || product.images?.[0] || "" };
 }
 
 export class OrderError extends Error {
@@ -41,6 +65,7 @@ export function prepareCheckout(req, paymentMethod, bankTransfer) {
   };
   const discountPercent = discountPercentage(req.body.discountPercent ?? 0);
   if (channel !== "pos" && discountPercent !== 0) throw new OrderError(400, "Customer checkout discounts are not supported.");
+  const couponCode = channel === "pos" ? null : normalizeCouponCode(req.body.couponCode);
   const expectedTotal = req.body.expectedTotal;
   if (expectedTotal !== undefined) cents(expectedTotal, "Expected total");
   const customer = {
@@ -54,8 +79,15 @@ export function prepareCheckout(req, paymentMethod, bankTransfer) {
     customerName: text(req.body.customerName, "Walk-in Customer"),
     customerPhone: text(req.body.customerPhone),
   };
-  const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ items, customer, paymentMethod, discountPercent, expectedTotal, bankTransfer: bankTransfer ? { transferReference: bankTransfer.transferReference, transferDate: bankTransfer.transferDate, transferredAmount: bankTransfer.transferredAmount, proofName: bankTransfer.proofName } : null })).digest("hex");
-  return { key, scope, fingerprint, items, customer, discountPercent, expectedTotal, paymentMethod, bankTransfer, isPOS: channel === "pos", userEmail: req.user?.email?.toLowerCase() || null };
+  if (channel !== "pos") {
+    for (const field of ["name", "phone", "address", "city", "district"]) {
+      if (typeof req.body[field] !== "string" || !req.body[field].trim()) throw new OrderError(400, `Please provide your ${field}.`);
+    }
+    if (!isValidEmail(req.body.email)) throw new OrderError(400, "Please provide a valid email address.");
+    if (!/^\+?[\d\s()-]{9,20}$/.test(customer.phone)) throw new OrderError(400, "Please provide a valid phone number.");
+  }
+  const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ items, customer, paymentMethod, discountPercent, expectedTotal, ...(couponCode ? { couponCode } : {}), bankTransfer: bankTransfer ? { transferReference: bankTransfer.transferReference, transferDate: bankTransfer.transferDate, transferredAmount: bankTransfer.transferredAmount, proofName: bankTransfer.proofName } : null })).digest("hex");
+  return { key, scope, fingerprint, items, customer, discountPercent, couponCode, expectedTotal, paymentMethod, bankTransfer, isPOS: channel === "pos", userEmail: req.user?.email?.toLowerCase() || null };
 }
 
 function replay(order, checkout) {
@@ -70,26 +102,36 @@ export async function createOrderTransaction(checkout) {
   const existing = await Order.findOne(identity);
   if (existing) return replay(existing, checkout);
   // Wait for configured indexes before accepting concurrent writes.
-  await Order.init();
+  await Promise.all([Order.init(), InventoryLog.init()]);
+  const shipping = checkout.isPOS ? null : await shippingConfig();
   const session = await mongoose.startSession();
   let result;
+  let lowStock = [];
   try {
     await session.withTransaction(async () => {
       const prior = await Order.findOne(identity, null, { session });
       if (prior) { result = replay(prior, checkout); return; }
       if (checkout.bankTransfer && await Order.exists({ "bankTransfer.transferReference": checkout.bankTransfer.transferReference }, { session })) throw new OrderError(409, "This transfer reference has already been submitted.");
+      const movements = [];
+      const crossed = [];
       const pricedProducts = [];
       const items = [];
       for (const item of checkout.items) {
-        const product = await Product.findOneAndUpdate({ productId: item.productId, isAvailable: { $ne: false }, stock: { $gte: item.quantity } }, { $inc: { stock: -item.quantity } }, { session, returnDocument: "after" });
-        if (!product) throw new OrderError(400, `Insufficient stock or unavailable product: ${item.productId}.`);
+        const line = resolveLine(await Product.findOne({ productId: item.productId }, null, { session }), item);
+        const filter = { productId: item.productId, stock: { $gte: item.quantity }, ...(line.variantSku ? { variants: { $elemMatch: { sku: line.variantSku, stock: { $gte: item.quantity } } } } : {}) };
+        const product = await Product.findOneAndUpdate(filter, { $inc: { stock: -item.quantity, ...(line.variantSku ? { "variants.$.stock": -item.quantity } : {}) } }, { session, returnDocument: "after" });
+        if (!product) throw new OrderError(400, `Product unavailable or insufficient stock: ${item.productId}.`);
+        if (product.stock <= 5 && product.stock + item.quantity > 5) crossed.push({ name: product.name, stock: product.stock });
+        movements.push({ productId: item.productId, productName: product.name, variantSku: line.variantSku, change: -item.quantity, reason: "order", actorEmail: checkout.userEmail });
         if (product.stock === 0) await Product.updateOne({ productId: item.productId }, { $set: { isAvailable: false } }, { session });
-        const price = Number(product.price);
+        const price = line.price;
         if (!Number.isFinite(price) || price < 0) throw new OrderError(409, "Product pricing is unavailable.");
         pricedProducts.push({ price, quantity: item.quantity, shippingOptions: product.shippingOptions });
-        items.push({ productId: product.productId, name: product.name, quantity: item.quantity, unitPrice: price, image: product.images?.[0] || "" });
+        items.push({ productId: product.productId, name: product.name, variantSku: line.variantSku, variantName: line.variantName, quantity: item.quantity, unitPrice: price, image: line.image });
       }
-      const financials = calculateFinancials(pricedProducts, { isPOS: checkout.isPOS, district: checkout.customer.district, discountPercent: checkout.discountPercent });
+      const subtotalCents = pricedProducts.reduce((sum, product) => sum + cents(product.price, "Product price", 409) * product.quantity, 0);
+      const coupon = await resolveCoupon(checkout.couponCode, subtotalCents, { session, emails: [checkout.userEmail, checkout.customer.email], redeem: true });
+      const financials = calculateFinancials(pricedProducts, { shipping, couponCents: coupon?.discountCents || 0, isPOS: checkout.isPOS, district: checkout.customer.district, discountPercent: checkout.discountPercent });
       if (checkout.expectedTotal !== undefined && cents(checkout.expectedTotal) !== cents(financials.total)) throw new OrderError(409, "Prices or delivery charges changed. Refresh your order quote before paying.");
       if (checkout.bankTransfer && cents(checkout.bankTransfer.transferredAmount) !== cents(financials.total)) throw new OrderError(400, "Transferred amount must match the server-calculated order total.");
       const order = new Order({
@@ -98,11 +140,15 @@ export async function createOrderTransaction(checkout) {
         ...checkout.customer, userEmail: checkout.userEmail,
         paymentMethod: checkout.paymentMethod, bankTransfer: checkout.bankTransfer,
         status: checkout.isPOS ? "COMPLETED" : "pending", paymentStatus: checkout.isPOS ? "Paid" : "Pending",
+        couponCode: coupon?.code || null, statusHistory: [{ status: checkout.isPOS ? "COMPLETED" : "pending" }],
         ...financials, items, ...(checkout.isPOS ? { paidAt: new Date() } : {}),
       });
       await order.save({ session });
+      await InventoryLog.insertMany(movements.map((entry) => ({ ...entry, orderId: order.orderId })), { session });
       result = { order, replayed: false };
+      lowStock = crossed;
     }, transactionOptions);
+    notifyLowStock(lowStock);
     return result;
   } catch (error) {
     // A concurrent winner owns the key; the aborted transaction changed no stock.
@@ -116,33 +162,84 @@ export async function createOrderTransaction(checkout) {
   } finally { await session.endSession(); }
 }
 
-export async function cancelOrderTransaction(orderId, actorEmail) {
+async function restoreInventory(order, session, reason, actorEmail) {
+  for (const item of order.items) {
+    if (!Number.isSafeInteger(item.quantity) || item.quantity <= 0) throw new OrderError(409, "Invalid historical order inventory; reconciliation required.");
+    const update = await Product.updateOne({ productId: item.productId }, [{ $set: {
+      isAvailable: { $cond: [{ $lte: ["$stock", 0] }, true, "$isAvailable"] },
+      stock: { $add: ["$stock", item.quantity] },
+      ...(item.variantSku ? { variants: { $map: { input: "$variants", as: "variant", in: { $cond: [{ $eq: ["$$variant.sku", item.variantSku] }, { $mergeObjects: ["$$variant", { stock: { $add: ["$$variant.stock", item.quantity] } }] }, "$$variant"] } } } } : {}),
+    } }], { session, updatePipeline: true });
+    await InventoryLog.create([{ productId: item.productId, productName: item.name, variantSku: item.variantSku || "", change: item.quantity, reason, orderId: order.orderId, actorEmail }], { session });
+    if (update.matchedCount !== 1) throw new OrderError(409, "An order product no longer exists. Inventory reconciliation is required.");
+  }
+  order.stockRestored = true;
+}
+
+async function inOrderTransaction(filter, work) {
   const session = await mongoose.startSession();
   let result;
   try {
     await session.withTransaction(async () => {
-      const order = await Order.findOne({ orderId }, null, { session });
+      const order = await Order.findOne(filter, null, { session });
       if (!order) throw new OrderError(404, "Order not found.");
-      if (order.status === "cancelled" && order.stockRestored) { result = order; return; }
-      if (["fulfilled", "COMPLETED"].includes(order.status) || order.paymentStatus === "Paid" || order.paymentStatus === "Chargedback") throw new OrderError(409, "Paid or fulfilled orders require a refund/return workflow before cancellation.");
-      if (!order.stockRestored) {
-        for (const item of order.items) {
-          if (!Number.isSafeInteger(item.quantity) || item.quantity <= 0) throw new OrderError(409, "Invalid historical order inventory; reconciliation required.");
-          const update = await Product.updateOne({ productId: item.productId }, [{ $set: {
-            isAvailable: { $cond: [{ $lte: ["$stock", 0] }, true, "$isAvailable"] },
-            stock: { $add: ["$stock", item.quantity] },
-          } }], { session, updatePipeline: true });
-          if (update.matchedCount !== 1) throw new OrderError(409, "An order product no longer exists. Inventory reconciliation is required.");
-        }
-      }
-      order.status = "cancelled";
-      order.paymentStatus = "Cancelled";
-      order.stockRestored = true;
-      order.cancelledBy = actorEmail;
-      order.cancelledAt = new Date();
+      await work(order, session);
       await order.save({ session });
       result = order;
     }, transactionOptions);
     return result;
   } finally { await session.endSession(); }
+}
+
+// `userEmail` limits a cancellation to that customer's own order while it is still pending.
+export async function cancelOrderTransaction(orderId, actorEmail, { userEmail, note, onlyUnpaidCard } = {}) {
+  return inOrderTransaction({ orderId, ...(userEmail ? { userEmail } : {}) }, async (order, session) => {
+    if (order.status === "cancelled" && order.stockRestored) return;
+    if (onlyUnpaidCard && (order.status !== "pending" || order.paymentStatus !== "Pending")) throw new OrderError(409, "Order was already settled.");
+    if (userEmail && order.status !== "pending") throw new OrderError(409, "This order is already being processed. Please contact us to change it.");
+    if (order.status !== "cancelled" && !allowedTransitions(order).includes("cancelled")) throw new OrderError(409, "Paid, shipped or completed orders must be refunded instead of cancelled.");
+    if (!order.stockRestored) await restoreInventory(order, session, "cancelled", actorEmail);
+    if (order.couponCode) await Coupon.updateOne({ code: order.couponCode, usedCount: { $gt: 0 } }, { $inc: { usedCount: -1 } }, { session });
+    order.status = "cancelled";
+    order.paymentStatus = "Cancelled";
+    order.cancelledBy = actorEmail;
+    order.cancelledAt = new Date();
+    order.statusHistory.push({ status: "cancelled", actorEmail, note });
+  });
+}
+
+// Records a refund made outside this system. It does not move any money.
+export async function refundOrderTransaction(orderId, actorEmail, { note, restock }) {
+  return inOrderTransaction({ orderId }, async (order, session) => {
+    if (!allowedTransitions(order).includes("refunded")) throw new OrderError(409, "Only paid orders can be refunded.");
+    if (restock && !order.stockRestored) await restoreInventory(order, session, "refunded", actorEmail);
+    order.status = "refunded";
+    order.paymentStatus = "Refunded";
+    order.refundedAt = new Date();
+    order.statusHistory.push({ status: "refunded", actorEmail, note });
+  });
+}
+
+export async function returnOrderTransaction(orderId, actorEmail, { note, restock }) {
+  return inOrderTransaction({ orderId }, async (order, session) => {
+    if (!allowedTransitions(order).includes("returned")) throw new OrderError(409, "Only delivered orders can be returned.");
+    if (restock && !order.stockRestored) await restoreInventory(order, session, "returned", actorEmail);
+    order.status = "returned";
+    if (order.returnRequest) { order.returnRequest.status = "Approved"; order.returnRequest.resolvedAt = new Date(); }
+    order.statusHistory.push({ status: "returned", actorEmail, note });
+  });
+}
+
+// Frees the stock held by a card order that was never paid. Safe to call repeatedly.
+export async function releaseUnpaidOrder(orderId, note) {
+  const order = await Order.findOne({ orderId, paymentMethod: "CARD", status: "pending", paymentStatus: "Pending" });
+  if (!order) return null;
+  try { return await cancelOrderTransaction(orderId, "system", { note, onlyUnpaidCard: true }); }
+  catch (error) { if (error.statusCode === 409) return null; throw error; }
+}
+
+export async function releaseExpiredCardOrders(maxAgeMinutes = 60) {
+  const stale = await Order.find({ paymentMethod: "CARD", status: "pending", paymentStatus: "Pending", createdAt: { $lt: new Date(Date.now() - maxAgeMinutes * 60000) } }).select("orderId").limit(100);
+  for (const { orderId } of stale) await releaseUnpaidOrder(orderId, "Payment not completed in time");
+  return stale.length;
 }

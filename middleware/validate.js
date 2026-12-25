@@ -27,7 +27,7 @@ export function parsePagination(req, defaultLimit = 10, maxLimit = 100) {
 // Email format validator
 export function isValidEmail(email) {
   if (typeof email !== "string") return false;
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const emailRegex = /^[^\s@]{1,64}@[^\s@.]+(\.[^\s@.]+)+$/;
   return emailRegex.test(email.trim());
 }
 

@@ -1,5 +1,15 @@
 import mongoose from "mongoose";
 
+const addressSchema = new mongoose.Schema({
+  label: { type: String, trim: true, maxlength: 40, default: "Home" },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  phone: { type: String, required: true, trim: true, maxlength: 20 },
+  address: { type: String, required: true, trim: true, maxlength: 300 },
+  city: { type: String, required: true, trim: true, maxlength: 100 },
+  district: { type: String, required: true, trim: true, maxlength: 100 },
+  isDefault: { type: Boolean, default: false },
+});
+
 const userSchema = new mongoose.Schema(
   {
     email: {
@@ -40,6 +50,11 @@ const userSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    phone: { type: String, trim: true, maxlength: 20, default: "" },
+    addresses: { type: [addressSchema], default: [], validate: [(list) => list.length <= 10, "You can save up to 10 addresses."] },
+    // Only references are stored; names, prices and stock are always read from products.
+    cart: { type: [{ _id: false, productId: String, variantSku: { type: String, default: "" }, quantity: { type: Number, min: 1 } }], default: [], select: false },
+    wishlist: { type: [String], default: [], select: false },
     image: {
       type: String,
       required: true,

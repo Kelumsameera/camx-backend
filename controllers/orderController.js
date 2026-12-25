@@ -6,9 +6,34 @@ import logger from "../utils/logger.js";
 import { generateCsv } from "../utils/csvSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
 import { getBankAccount, parseTransferDetails } from "../utils/bankTransfer.js";
-import { prepareCheckout, createOrderTransaction, cancelOrderTransaction, normalizeItems } from "../utils/orderTransactions.js";
+import { prepareCheckout, createOrderTransaction, cancelOrderTransaction, refundOrderTransaction, returnOrderTransaction, normalizeItems, resolveLine } from "../utils/orderTransactions.js";
 
+import { allowedTransitions, TARGET_STATUSES } from "../utils/orderStatus.js";
+import { normalizeCouponCode, resolveCoupon } from "../utils/coupons.js";
+import { payhereConfig } from "../utils/payhere.js";
+import { shippingConfig } from "../utils/shipping.js";
+import { notifyOrder } from "../utils/mailer.js";
 import { calculateFinancials, paidOrderFilter, paidOrderExpression, cents } from "../utils/orderFinancials.js";
+
+const RETURN_WINDOW_DAYS = Number(process.env.RETURN_WINDOW_DAYS) || 7;
+const returnRequestOf = (order) => order.returnRequest;
+const deliveredAt = (order) => new Date(order.statusHistory?.findLast((entry) => entry.status === "delivered")?.at || order.updatedAt).getTime();
+
+function adminOrder(order) {
+  return { ...order.toObject(), nextStatuses: allowedTransitions(order) };
+}
+
+// Customers never receive staff identities, audit notes or checkout internals.
+function customerOrder(order) {
+  const { idempotencyKey, idempotencyScope, requestFingerprint, paymentAudit, cancelledBy, statusHistory, bankTransfer, __v, ...rest } = order.toObject();
+  return {
+    ...rest,
+    statusHistory: (statusHistory || []).map(({ status, at }) => ({ status, at })),
+    ...(bankTransfer ? { bankTransfer: { ...bankTransfer, audit: undefined } } : {}),
+    canReturn: order.status === "delivered" && !returnRequestOf(order) && Date.now() - deliveredAt(order) < RETURN_WINDOW_DAYS * 86400000,
+    canCancel: order.status === "pending" && order.paymentStatus !== "Paid",
+  };
+}
 
 export async function quoteOrder(req, res) {
   try {
@@ -16,12 +41,21 @@ export async function quoteOrder(req, res) {
     const products = [];
     for (const item of normalizeItems(req.body.items)) {
       const product = await Product.findOne({ productId: item.productId });
-      if (!product || product.isAvailable === false || product.stock < item.quantity) return res.status(400).json({ message: "Product unavailable or insufficient stock: " + item.productId });
-      products.push({ price: product.price, quantity: item.quantity, shippingOptions: product.shippingOptions });
-      items.push({ ...item, name: product.name, unitPrice: product.price });
+      const line = resolveLine(product, item);
+      products.push({ price: line.price, quantity: item.quantity, shippingOptions: product.shippingOptions });
+      items.push({ ...item, name: product.name, variantName: line.variantName, unitPrice: line.price });
     }
     if (typeof req.body.district !== "string" || req.body.district.length > 100) return res.status(400).json({ message: "A delivery district is required." });
-    return res.json({ ...calculateFinancials(products, { district: req.body.district }), items });
+    const subtotalCents = products.reduce((sum, product) => sum + cents(Number(product.price), "Product price", 409) * product.quantity, 0);
+    let coupon = null;
+    let couponError;
+    try {
+      coupon = await resolveCoupon(normalizeCouponCode(req.body.couponCode), subtotalCents, { emails: [req.user?.email?.toLowerCase()] });
+    } catch (error) {
+      if (error.statusCode !== 400) throw error;
+      couponError = error.message; // An unusable coupon must not block the rest of the quote.
+    }
+    return res.json({ ...calculateFinancials(products, { shipping: await shippingConfig(), district: req.body.district, couponCents: coupon?.discountCents || 0 }), couponCode: coupon?.code || null, couponError, items });
   } catch (error) { return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : "Unable to calculate order quote." }); }
 }
 
@@ -32,7 +66,7 @@ export async function quoteOrder(req, res) {
 export async function checkoutOrder(req, res) {
   const isPOS = req.checkoutChannel === "pos";
   const paymentMethod = req.body.paymentMethod === undefined ? (isPOS ? "CASH" : "COD") : req.body.paymentMethod;
-  const allowedMethods = isPOS ? ["CASH"] : ["COD", "BANK_TRANSFER"];
+  const allowedMethods = isPOS ? ["CASH"] : ["COD", "BANK_TRANSFER", ...(payhereConfig() ? ["CARD"] : [])];
   if (isPOS && !isAdmin(req)) return res.status(req.user ? 403 : 401).json({ success: false, message: "Admin access is required for POS checkout." });
   if (!allowedMethods.includes(paymentMethod)) return res.status(400).json({ success: false, message: "Unsupported payment method. Allowed methods: " + allowedMethods.join(", ") + "." });
   let bankTransfer;
@@ -47,7 +81,8 @@ export async function checkoutOrder(req, res) {
     const checkout = prepareCheckout(req, paymentMethod, bankTransfer);
     const { order, replayed } = await createOrderTransaction(checkout);
     logger.info("Checkout completed", { orderId: order.orderId, replayed });
-    return res.status(replayed ? 200 : 201).json({ success: true, message: replayed ? "Order already processed (idempotent response)." : "Order completed successfully.", order });
+    if (!replayed && !isPOS) notifyOrder(order);
+    return res.status(replayed ? 200 : 201).json({ success: true, message: replayed ? "Order already processed (idempotent response)." : "Order completed successfully.", order: isPOS ? adminOrder(order) : customerOrder(order) });
   } catch (error) {
     logger.error("Checkout transaction failed", error);
     return res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "Error completing order. Retry with the same checkout key." });
@@ -57,13 +92,24 @@ export async function checkoutOrder(req, res) {
 // ======================================
 // GET ORDERS (CAMX-013, CAMX-025)
 // ======================================
+function adminOrderFilter(query) {
+  const filter = {};
+  if (typeof query.status === "string" && query.status) filter.status = query.status;
+  const search = typeof query.q === "string" ? query.q.trim().slice(0, 100) : "";
+  if (search) {
+    const pattern = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    filter.$or = ["orderId", "name", "customerName", "email", "phone", "customerPhone"].map((field) => ({ [field]: pattern }));
+  }
+  return filter;
+}
+
 export async function getOrders(req, res) {
   try {
     const { page, limit, skip } = parsePagination(req, 20, 100);
 
     if (!isAdmin(req) && !req.user) return res.status(401).json({ success: false, message: "Unauthorized" });
-    const filter = isAdmin(req) ? {} : { userEmail: req.user.email.toLowerCase() };
-    const orders = await Order.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit);
+    const filter = isAdmin(req) ? adminOrderFilter(req.query) : { userEmail: req.user.email.toLowerCase() };
+    const orders = (await Order.find(filter).sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit)).map(isAdmin(req) ? adminOrder : customerOrder);
     if (req.query.paginated === "true") {
       const total = await Order.countDocuments(filter);
       return res.json({ orders, page, limit, total, totalPages: Math.ceil(total / limit) });
@@ -94,7 +140,7 @@ export async function getOrderById(req, res) {
       return res.status(403).json({ success: false, message: "Forbidden: Access denied to this order" });
     }
 
-    return res.status(200).json(order);
+    return res.status(200).json(isAdmin(req) ? adminOrder(order) : customerOrder(order));
   } catch (error) {
     logger.error("GET ORDER ERROR", error);
     return res.status(500).json({ success: false, message: "Error fetching order." });
@@ -146,7 +192,7 @@ export async function downloadOrdersCsv(req, res) {
 
     const headers = ["Order ID", "Created At", "Status", "Payment Method", "Total (LKR)", "Items"];
     const rows = orders.map((order) => {
-      const itemDescriptions = order.items.map((item) => `${item.name} x${item.quantity}`).join("; ");
+      const itemDescriptions = order.items.map((item) => `${item.name}${item.variantName ? ` (${item.variantName})` : ""} x${item.quantity}`).join("; ");
       return [order.orderId, order.createdAt ? order.createdAt.toISOString() : "", order.status, order.paymentMethod, order.total, itemDescriptions];
     });
 
@@ -170,38 +216,86 @@ export async function updateOrderStatus(req, res) {
   }
 
   const { orderId } = req.params;
-  const { status } = req.body;
-
-  const validStatuses = ["pending", "paid", "fulfilled", "cancelled", "COMPLETED"];
-  if (!status || !validStatuses.includes(status)) {
-    return res.status(400).json({
-      success: false,
-      message: `Invalid order status. Allowed values: ${validStatuses.join(", ")}`,
-    });
+  const { status, note = "", courier = "", trackingNumber = "", restock = false } = req.body;
+  if (!TARGET_STATUSES.includes(status)) return res.status(400).json({ success: false, message: `Invalid order status. Allowed values: ${TARGET_STATUSES.join(", ")}` });
+  if ([note, courier].some((value) => typeof value !== "string" || value.length > 500) || typeof trackingNumber !== "string" || trackingNumber.length > 100 || courier.length > 100) {
+    return res.status(400).json({ success: false, message: "Invalid status details." });
   }
 
   try {
-    if (status === "cancelled") {
-      const order = await cancelOrderTransaction(orderId, req.user.email);
-      return res.json({ success: true, message: "Order cancelled and inventory released.", order });
+    let order;
+    if (status === "cancelled") order = await cancelOrderTransaction(orderId, req.user.email);
+    else if (status === "returned") order = await returnOrderTransaction(orderId, req.user.email, { note: note.trim(), restock: restock === true });
+    else if (status === "refunded") {
+      if (note.trim().length < 3) return res.status(400).json({ success: false, message: "Add a refund note (at least 3 characters)." });
+      order = await refundOrderTransaction(orderId, req.user.email, { note: note.trim(), restock: restock === true });
+    } else {
+      const current = await Order.findOne({ orderId });
+      if (!current) return res.status(404).json({ success: false, message: "Order not found." });
+      if (!allowedTransitions(current).includes(status)) {
+        return res.status(409).json({ success: false, message: `This order cannot move from ${current.status} to ${status}. Check its payment and current status.` });
+      }
+      // Matching the status we validated makes concurrent updates safe.
+      order = await Order.findOneAndUpdate(
+        { orderId, status: current.status, paymentStatus: current.paymentStatus },
+        { $set: { status, ...(status === "shipped" ? { courier: courier.trim(), trackingNumber: trackingNumber.trim() } : {}) }, $push: { statusHistory: { status, actorEmail: req.user.email, note: note.trim(), at: new Date() } } },
+        { returnDocument: "after", runValidators: true },
+      );
+      if (!order) return res.status(409).json({ success: false, message: "This order was just changed by someone else. Refresh and try again." });
     }
-    const priorStatuses = { pending: ["pending"], paid: ["pending", "paid"], fulfilled: ["pending", "paid", "fulfilled"], COMPLETED: ["pending", "paid", "fulfilled", "COMPLETED"] };
-    const filter = { orderId, status: { $in: priorStatuses[status] }, stockRestored: { $ne: true } };
-    if (["paid", "fulfilled", "COMPLETED"].includes(status)) {
-      filter.$or = [{ paymentMethod: { $nin: ["BANK_TRANSFER", "BankTransfer"] } }, { paymentStatus: "Paid", "bankTransfer.verificationStatus": "Approved" }];
-    }
-    if (["paid", "COMPLETED"].includes(status)) filter.paymentStatus = "Paid";
-    const order = await Order.findOneAndUpdate(filter, { $set: { status } }, { returnDocument: "after" });
-
-    if (!order) {
-      return res.status(409).json({ success: false, message: "Order not found, already cancelled, or payment requires verification before this status change." });
-    }
-
     logger.info("Order status updated", { orderId, status });
-    return res.status(200).json({ success: true, message: "Order status updated successfully.", order });
+    notifyOrder(order);
+    return res.json({ success: true, message: `Order marked as ${status}.`, order: adminOrder(order) });
   } catch (error) {
     logger.error("UPDATE ORDER STATUS ERROR", error);
     return res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "Error updating order status." });
+  }
+}
+
+// A signed-in customer cancels their own order while it is still pending.
+export async function cancelOwnOrder(req, res) {
+  try {
+    const order = await cancelOrderTransaction(req.params.orderId, req.user.email, { userEmail: req.user.email.toLowerCase() });
+    notifyOrder(order);
+    return res.json({ success: true, message: "Order cancelled.", order: customerOrder(order) });
+  } catch (error) {
+    logger.error("CUSTOMER CANCEL ERROR", error);
+    return res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "Error cancelling order." });
+  }
+}
+
+export async function requestReturn(req, res) {
+  const { reason } = req.body;
+  if (typeof reason !== "string" || reason.trim().length < 5 || reason.length > 500) return res.status(400).json({ success: false, message: "Tell us why you are returning this order (5-500 characters)." });
+  try {
+    const current = await Order.findOne({ orderId: req.params.orderId, userEmail: req.user.email.toLowerCase() });
+    if (!current) return res.status(404).json({ success: false, message: "Order not found." });
+    if (!customerOrder(current).canReturn) return res.status(409).json({ success: false, message: "This order cannot be returned online. Please contact us." });
+    const order = await Order.findOneAndUpdate({ _id: current._id, status: "delivered", returnRequest: { $exists: false } }, { $set: { returnRequest: { reason: reason.trim(), status: "Requested", requestedAt: new Date() } } }, { returnDocument: "after", runValidators: true });
+    if (!order) return res.status(409).json({ success: false, message: "A return was already requested." });
+    return res.json({ success: true, order: customerOrder(order) });
+  } catch (error) { logger.error("RETURN REQUEST ERROR", error); return res.status(500).json({ success: false, message: "Unable to request a return." }); }
+}
+
+export async function rejectReturn(req, res) {
+  try {
+    const order = await Order.findOneAndUpdate({ orderId: req.params.orderId, status: "delivered", "returnRequest.status": "Requested" }, { $set: { "returnRequest.status": "Rejected", "returnRequest.resolvedAt": new Date() } }, { returnDocument: "after" });
+    return order ? res.json({ success: true, order: adminOrder(order) }) : res.status(409).json({ success: false, message: "There is no open return request for this order." });
+  } catch (error) { logger.error("REJECT RETURN ERROR", error); return res.status(500).json({ success: false, message: "Unable to update the return." }); }
+}
+
+// Guest tracking: needs both the unguessable order ID and the checkout email, and returns no address.
+export async function trackOrder(req, res) {
+  const { orderId, email } = req.body;
+  if (typeof orderId !== "string" || typeof email !== "string") return res.status(400).json({ success: false, message: "Enter your order ID and email." });
+  try {
+    const order = await Order.findOne({ orderId: orderId.trim(), email: email.trim().toLowerCase() });
+    if (!order) return res.status(404).json({ success: false, message: "No order matches that ID and email." });
+    const { orderId: id, status, paymentStatus, paymentMethod, courier, trackingNumber, createdAt, items, subtotal, shipping, discountGiven, total, statusHistory } = customerOrder(order);
+    return res.json({ success: true, order: { orderId: id, status, paymentStatus, paymentMethod, courier, trackingNumber, createdAt, items, subtotal, shipping, discountGiven, total, statusHistory } });
+  } catch (error) {
+    logger.error("TRACK ORDER ERROR", error);
+    return res.status(500).json({ success: false, message: "Unable to look up this order." });
   }
 }
 
@@ -227,11 +321,12 @@ export async function verifyBankTransfer(req, res) {
     }
     const order = await Order.findOneAndUpdate(filter, {
       $set: { paymentStatus: decision === "Approved" ? "Paid" : "Failed", "bankTransfer.verificationStatus": decision, ...(decision === "Approved" ? { status: "paid", paidAt: new Date() } : {}) },
-      $push: { "bankTransfer.audit": { actorEmail: req.user.email, action: decision, reason: reason.trim(), ...(decision === "Approved" ? { verifiedAmount } : {}), at: new Date() } },
+      $push: { ...(decision === "Approved" ? { statusHistory: { status: "paid", actorEmail: req.user.email, at: new Date() } } : {}), "bankTransfer.audit": { actorEmail: req.user.email, action: decision, reason: reason.trim(), ...(decision === "Approved" ? { verifiedAmount } : {}), at: new Date() } },
     }, { returnDocument: "after", runValidators: true });
     if (!order) return res.status(409).json({ success: false, message: "Order cannot be verified: check the amount, current payment status and cancellation state. Refresh the order." });
     logger.security("Bank transfer verified", { orderId: order.orderId, actorEmail: req.user.email, decision });
-    return res.json({ success: true, order });
+    if (decision === "Approved") notifyOrder(order);
+    return res.json({ success: true, order: adminOrder(order) });
   } catch (error) {
     logger.error("Bank transfer verification failed", error);
     return res.status(500).json({ success: false, message: "Unable to verify bank transfer." });
@@ -369,7 +464,9 @@ export async function getComprehensiveAnalytics(req, res) {
     });
     const totalProducts = await Product.countDocuments();
     const totalCustomers = await User.countDocuments({ role: { $in: ["user", "customer"] } });
-    return res.status(200).json({ overall, daily, bestSellers, growthData, totalProducts, totalCustomers });
+    const lowStock = await Product.find({ stock: { $lte: 5 } }).sort({ stock: 1, name: 1 }).limit(10).select("productId name stock images");
+    const statusCounts = Object.fromEntries((await Order.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }])).map((row) => [row._id, row.count]));
+    return res.status(200).json({ overall, daily, bestSellers, growthData, totalProducts, totalCustomers, lowStock, statusCounts });
   } catch (error) {
     logger.error("COMPREHENSIVE ANALYTICS ERROR", error);
     return res.status(500).json({ success: false, message: "Error fetching analytics" });
@@ -382,8 +479,8 @@ export async function collectPayment(req, res) {
     const { verifiedAmount, reason } = req.body;
     cents(verifiedAmount, "Collected amount");
     if (verifiedAmount <= 0 || typeof reason !== "string" || reason.trim().length < 3 || reason.length > 500) return res.status(400).json({ message: "Enter collected cash and a note (3–500 characters)." });
-    const order = await Order.findOneAndUpdate({ orderId: req.params.orderId, paymentMethod: "COD", paymentStatus: "Pending", status: { $in: ["pending", "paid", "fulfilled"] }, stockRestored: { $ne: true }, total: verifiedAmount }, { $set: { paymentStatus: "Paid", paidAt: new Date() }, $push: { paymentAudit: { actorEmail: req.user.email, reason: reason.trim(), verifiedAmount, at: new Date() } } }, { returnDocument: "after", runValidators: true });
+    const order = await Order.findOneAndUpdate({ orderId: req.params.orderId, paymentMethod: "COD", paymentStatus: "Pending", status: { $in: ["pending", "paid", "confirmed", "processing", "packed", "shipped", "delivered", "fulfilled"] }, stockRestored: { $ne: true }, total: verifiedAmount }, { $set: { paymentStatus: "Paid", paidAt: new Date() }, $push: { paymentAudit: { actorEmail: req.user.email, reason: reason.trim(), verifiedAmount, at: new Date() } } }, { returnDocument: "after", runValidators: true });
     if (!order) return res.status(409).json({ message: "Check collected amount and current order/payment status. Refresh the order." });
-    return res.json({ success: true, order });
+    return res.json({ success: true, order: adminOrder(order) });
   } catch (error) { return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : "Unable to record collected payment." }); }
 }

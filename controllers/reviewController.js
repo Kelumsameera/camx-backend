@@ -15,6 +15,19 @@ function isOwner(review, req) {
   return review.userId.toString() === (req.user._id || req.user.id).toString();
 }
 
+const cleanImages = (images) => (Array.isArray(images) ? images.filter((img) => typeof img === "string" && img.length <= 500 && /^https:\/\//i.test(img)).slice(0, 5) : []);
+
+// Real, approved, well-rated reviews for the homepage.
+export async function getFeaturedReviews(req, res) {
+  try {
+    const reviews = await Review.find({ rating: { $gte: 4 }, status: "approved", hidden: false, deleted: false }).sort({ verified: -1, helpful: -1, createdAt: -1 }).limit(6).select("name rating title comment verified createdAt").populate("productId", "name productId");
+    return res.json(reviews);
+  } catch (err) {
+    logger.error("Error fetching featured reviews", err);
+    return res.status(500).json({ success: false, message: "Error fetching reviews" });
+  }
+}
+
 // ==============================
 // CREATE REVIEW (CAMX-017, CAMX-019)
 // ==============================
@@ -94,7 +107,9 @@ export async function createReview(req, res) {
       title: sanitizedTitle,
       comment: sanitizedComment,
       verified: isVerifiedPurchase, // Calculated server-side, client parameter ignored
-      images: Array.isArray(images) ? images.filter((img) => typeof img === "string") : [],
+      images: cleanImages(images),
+      // Anonymous reviews wait for a moderator; signed-in customers can only post one each.
+      status: userId ? "approved" : "pending",
     });
 
     const saved = await review.save();
@@ -106,6 +121,8 @@ export async function createReview(req, res) {
       review: saved,
     });
   } catch (err) {
+    if (err.name === "ValidationError") return res.status(400).json({ success: false, message: Object.values(err.errors)[0]?.message || "Check your review." });
+    if (err.code === 11000) return res.status(400).json({ success: false, message: "You have already reviewed this product" });
     logger.error("Error creating review", err);
     return res.status(500).json({
       success: false,
@@ -284,7 +301,7 @@ export async function updateReview(req, res) {
       if (numRating >= 1 && numRating <= 5) review.rating = numRating;
     }
     if (Array.isArray(images)) {
-      review.images = images.filter((img) => typeof img === "string");
+      review.images = cleanImages(images);
     }
 
     await review.save();
@@ -354,9 +371,12 @@ export async function adminGetAllReviews(req, res) {
   try {
     const { page, limit, skip } = parsePagination(req, 20, 100);
 
-    const reviews = await Review.find().populate("userId", "firstName lastName email").populate("productId", "name productId").sort({ createdAt: -1 }).skip(skip).limit(limit);
+    const status = ["pending", "approved", "rejected"].includes(req.query.status) ? req.query.status : null;
+    const filter = req.query.status === "deleted" ? { deleted: true } : { deleted: false, ...(status && { status }) };
 
-    const total = await Review.countDocuments();
+    const reviews = await Review.find(filter).populate("userId", "firstName lastName email").populate("productId", "name productId").sort({ createdAt: -1 }).skip(skip).limit(limit);
+
+    const total = await Review.countDocuments(filter);
 
     return res.status(200).json({
       success: true,

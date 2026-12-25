@@ -1,14 +1,18 @@
 import express from "express";
-import { checkoutOrder, getOrders, getOrderById, getSalesAnalytics, downloadOrdersCsv, updateOrderStatus, getComprehensiveAnalytics, getDashboardStats, getBankTransferConfig, verifyBankTransfer, quoteOrder, collectPayment } from "../controllers/orderController.js";
-import { requireAdmin } from "../middleware/auth.js";
-import { checkoutLimiter } from "../middleware/rateLimiter.js";
+import { checkoutOrder, getOrders, getOrderById, getSalesAnalytics, downloadOrdersCsv, updateOrderStatus, getComprehensiveAnalytics, getDashboardStats, getBankTransferConfig, verifyBankTransfer, quoteOrder, collectPayment, cancelOwnOrder, trackOrder, requestReturn, rejectReturn } from "../controllers/orderController.js";
+import { requireAdmin, requireAuth } from "../middleware/auth.js";
+import { checkoutLimiter, posLimiter, quoteLimiter, trackLimiter } from "../middleware/rateLimiter.js";
 
 const orderRouter = express.Router();
 
-orderRouter.post("/quote", checkoutLimiter, quoteOrder);
+orderRouter.post("/quote", quoteLimiter, quoteOrder);
 orderRouter.patch("/:orderId/payment/collect", requireAdmin, collectPayment);
+orderRouter.post("/track", trackLimiter, trackOrder);
+orderRouter.post("/:orderId/return", requireAuth, requestReturn);
+orderRouter.patch("/:orderId/return/reject", requireAdmin, rejectReturn);
+orderRouter.post("/:orderId/cancel", requireAuth, cancelOwnOrder);
 orderRouter.post("/checkout", checkoutLimiter, checkoutOrder);
-orderRouter.post("/pos/checkout", requireAdmin, checkoutLimiter, (req, res, next) => {
+orderRouter.post("/pos/checkout", requireAdmin, posLimiter, (req, res, next) => {
   req.checkoutChannel = "pos";
   next();
 }, checkoutOrder);

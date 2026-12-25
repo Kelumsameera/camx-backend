@@ -14,6 +14,18 @@ const shippingOptionsSchema = new mongoose.Schema(
   { _id: false },
 );
 
+const variantSchema = new mongoose.Schema(
+  {
+    sku: { type: String, required: true, trim: true, maxlength: 60 },
+    name: { type: String, required: true, trim: true, maxlength: 100 }, // e.g. "Black / 64GB"
+    price: { type: Number, required: true, min: 0 },
+    labelPrice: { type: Number, default: 0, min: 0 },
+    stock: { type: Number, required: true, min: 0, default: 0 },
+    image: { type: String, default: "" },
+  },
+  { _id: false },
+);
+
 const productSchema = new mongoose.Schema(
   {
     productId: {
@@ -61,6 +73,16 @@ const productSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    sku: { type: String, trim: true, maxlength: 60, default: "" },
+    barcode: { type: String, trim: true, maxlength: 60, default: "" },
+    costPrice: { type: Number, min: 0, select: false }, // Admin only
+    tags: { type: [String], default: [] },
+    isPublished: { type: Boolean, default: true },
+    // When present, `stock` is the sum of variant stock and `price` the lowest variant price.
+    variants: { type: [variantSchema], default: [], validate: [(list) => new Set(list.map((item) => item.sku)).size === list.length, "Variant SKUs must be unique."] },
+    seoTitle: { type: String, trim: true, maxlength: 70, default: "" },
+    seoDescription: { type: String, trim: true, maxlength: 170, default: "" },
+    isFeatured: { type: Boolean, default: false },
     brand: {
       type: String,
       required: true,
@@ -89,6 +111,9 @@ const productSchema = new mongoose.Schema(
 
 productSchema.index({ category: 1, isAvailable: 1, createdAt: -1 });
 productSchema.index({ isAvailable: 1, stock: 1 });
+productSchema.index({ isAvailable: 1, price: 1 });
+productSchema.index({ isFeatured: 1, createdAt: -1 });
+productSchema.index({ sku: 1 }, { unique: true, partialFilterExpression: { sku: { $gt: "" } } });
 
 const Product = mongoose.models.Product || mongoose.model("Product", productSchema);
 export default Product;

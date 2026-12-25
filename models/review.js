@@ -129,10 +129,7 @@ reviewSchema.index(
   {
     unique: true,
     partialFilterExpression: {
-      userId: {
-        $exists: true,
-        $ne: null,
-      },
+      userId: { $type: "objectId" },
       deleted: false,
     },
   },

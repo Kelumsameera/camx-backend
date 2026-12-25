@@ -7,6 +7,8 @@ import helmet from "helmet";
 
 // MIDDLEWARE & UTILITIES
 import { authenticate } from "./middleware/auth.js";
+import { auditTrail } from "./middleware/auditTrail.js";
+import { releaseExpiredCardOrders } from "./utils/orderTransactions.js";
 import { generalLimiter } from "./middleware/rateLimiter.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import logger from "./utils/logger.js";
@@ -19,6 +21,7 @@ import reviewRouter from "./routes/reviewRouter.js";
 import analyticsRouter from "./routes/analyticsRoutes.js";
 import contactRouter from "./routes/contactRouter.js";
 import categoryRouter from "./routes/categoryRouter.js";
+import { couponRouter, settingsRouter, newsletterRouter, logRouter } from "./routes/storeRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
 
 dotenv.config();
@@ -82,6 +85,7 @@ app.get("/health/ready", async (req, res) => {
   } catch { return res.status(503).json({ success: false }); }
 });
 app.use(authenticate);
+app.use(auditTrail);
 
 // =========================
 // DATABASE CONNECTION
@@ -100,6 +104,10 @@ app.use("/api/analytics", analyticsRouter);
 app.use("/api/contacts", contactRouter);
 app.use("/api/categories", categoryRouter);
 app.use("/api/payments", paymentRoutes);
+app.use("/api/coupons", couponRouter);
+app.use("/api/settings", settingsRouter);
+app.use("/api/newsletter", newsletterRouter);
+app.use("/api/logs", logRouter);
 
 // Health check / root route
 app.get("/", (req, res) => {
@@ -131,6 +139,8 @@ export async function startServer() {
   const port = validateServerConfig();
   await mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 10000 });
   logger.info("Connected to MongoDB successfully");
+  // Card orders hold stock while the customer pays; free it when they never do.
+  setInterval(() => releaseExpiredCardOrders().catch((error) => logger.error("Releasing unpaid orders failed", error)), 5 * 60000).unref();
   return app.listen(port, () => logger.info(`Server running on port ${port}`));
 }
 if (!isRunningTests) startServer().catch(error => {

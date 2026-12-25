@@ -2,6 +2,8 @@ import mongoose from "mongoose";
 import Product from "../models/Product.js";
 import Order from "../models/Order.js";
 import Category from "../models/Category.js";
+import InventoryLog from "../models/InventoryLog.js";
+import Review from "../models/review.js";
 import { isAdmin } from "../middleware/auth.js";
 import { sanitizeHtml, sanitizeText, sanitizeSpecifications } from "../utils/xssSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
@@ -14,6 +16,39 @@ async function resolveCategory(categoryId) {
     return null;
   }
   return Category.findById(categoryId);
+}
+
+// Catalogue fields shared by create and update. Only fields present in the body are returned.
+function readDetails(body) {
+  const details = {};
+  for (const [field, max] of [["sku", 60], ["barcode", 60], ["seoTitle", 70], ["seoDescription", 170]]) if (typeof body[field] === "string") details[field] = sanitizeText(body[field]).slice(0, max);
+  for (const field of ["isFeatured", "isPublished"]) if (typeof body[field] === "boolean") details[field] = body[field];
+  if (Array.isArray(body.tags)) details.tags = body.tags.filter((tag) => typeof tag === "string").map((tag) => sanitizeText(tag).slice(0, 40)).filter(Boolean).slice(0, 20);
+  if (body.costPrice !== undefined && body.costPrice !== null && body.costPrice !== "") details.costPrice = Math.max(0, Number(body.costPrice) || 0);
+  if (Array.isArray(body.variants)) {
+    details.variants = body.variants.slice(0, 50).map((variant) => ({
+      sku: sanitizeText(String(variant?.sku ?? "")), name: sanitizeText(String(variant?.name ?? "")), price: Number(variant?.price), labelPrice: Number(variant?.labelPrice) || 0,
+      stock: Math.max(0, Math.trunc(Number(variant?.stock) || 0)), image: typeof variant?.image === "string" ? variant.image : "",
+    }));
+    if (details.variants.length) {
+      if (details.variants.some((variant) => !Number.isFinite(variant.price) || variant.price < 0)) throw Object.assign(new Error("Every option needs a valid price."), { statusCode: 400 });
+      const cheapest = details.variants.reduce((low, variant) => (variant.price < low.price ? variant : low));
+      details.price = cheapest.price;
+      details.labelPrice = cheapest.labelPrice || cheapest.price;
+      details.stock = details.variants.reduce((sum, variant) => sum + variant.stock, 0);
+      details.isAvailable = details.stock > 0;
+    }
+  }
+  return details;
+}
+
+const logStock = (product, change, reason, actorEmail) => (change ? InventoryLog.create({ productId: product.productId, productName: product.name, change, reason, actorEmail }).catch((error) => logger.error("Inventory log failed", error)) : null);
+
+function badInput(res, error) {
+  if (error.code === 11000) return res.status(409).json({ success: false, message: "Another product already uses that SKU or product ID." });
+  if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
+  if (error.name === "ValidationError") return res.status(400).json({ success: false, message: Object.values(error.errors)[0]?.message || "Check the product details." });
+  return null;
 }
 
 // Format and validate product DTO
@@ -53,6 +88,7 @@ async function formatProduct(body, index = 0) {
     stock: stockValue,
     isAvailable: body.isAvailable !== undefined ? Boolean(body.isAvailable) : stockValue > 0,
     ...(body.shippingOptions && { shippingOptions: body.shippingOptions }),
+    ...readDetails(body),
   };
 }
 
@@ -72,30 +108,79 @@ export async function createProduct(req, res) {
     const product = new Product(formattedProduct);
     await product.save();
 
+    await logStock(product, product.stock, "created", req.user.email);
     logger.info("Product created", { productId: product.productId });
     return res.status(201).json({ success: true, message: "Product created successfully", product });
   } catch (error) {
+    if (badInput(res, error)) return;
+    if (error.message === "A valid category is required") return res.status(400).json({ success: false, message: error.message });
     logger.error("Error creating product", error);
-    return res.status(500).json({ success: false, message: "Error creating product", error: error.message });
+    return res.status(500).json({ success: false, message: "Error creating product" });
   }
 }
 
+const VISIBLE = { isAvailable: { $ne: false }, isPublished: { $ne: false } };
+
 // ==========================================
-// GET ALL PRODUCTS (PAGINATED) (CAMX-025)
+// CATALOGUE READS
 // ==========================================
+async function withRatings(products) {
+  const ratings = await Review.aggregate([
+    { $match: { productId: { $in: products.map((product) => product._id) }, hidden: false, deleted: false, status: "approved" } },
+    { $group: { _id: "$productId", rating: { $avg: "$rating" }, reviews: { $sum: 1 } } },
+  ]);
+  const byId = new Map(ratings.map((row) => [String(row._id), row]));
+  return products.map((product) => {
+    const row = byId.get(String(product._id));
+    return { ...product.toObject({ flattenMaps: true }), rating: row ? Math.round(row.rating * 10) / 10 : 0, reviews: row?.reviews || 0 };
+  });
+}
+
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const queryText = (value) => (typeof value === "string" ? value.trim().slice(0, 100) : "");
+
+// A category (ID or slug) plus everything nested below it.
+async function categoryBranch(value) {
+  const all = await Category.find().select("slug parent").lean();
+  const root = all.find((category) => String(category._id) === value || category.slug === value);
+  if (!root) return [];
+  const ids = [root._id];
+  for (const id of ids) ids.push(...all.filter((category) => String(category.parent) === String(id) && !ids.some((known) => String(known) === String(category._id))).map((category) => category._id));
+  return ids;
+}
+
+const SORTS = { newest: { createdAt: -1, _id: -1 }, priceLow: { price: 1, _id: -1 }, priceHigh: { price: -1, _id: -1 }, name: { name: 1, _id: -1 } };
+
+async function catalogueFilter(query, admin) {
+  const filter = admin ? {} : { ...VISIBLE };
+  const category = queryText(query.category);
+  if (category) filter.category = { $in: await categoryBranch(category) };
+  // Every word must match somewhere, so "ezviz 3mp" finds "EZVIZ H6C Pro 3MP".
+  const words = queryText(query.q).split(/\s+/).filter(Boolean).slice(0, 6);
+  if (words.length) filter.$and = words.map((word) => { const pattern = new RegExp(escapeRegex(word), "i"); return { $or: [{ name: pattern }, { altName: pattern }, { brand: pattern }, { sku: pattern }, { tags: pattern }, { "variants.sku": pattern }] }; });
+  const brands = queryText(query.brand).split(",").map((brand) => brand.trim()).filter(Boolean);
+  if (brands.length) filter.brand = { $in: brands };
+  const price = {};
+  if (query.minPrice && Number.isFinite(Number(query.minPrice))) price.$gte = Number(query.minPrice);
+  if (query.maxPrice && Number.isFinite(Number(query.maxPrice))) price.$lte = Number(query.maxPrice);
+  if (Object.keys(price).length) filter.price = price;
+  if (query.inStock === "true") filter.stock = { $gt: 0 };
+  if (query.featured === "true") filter.isFeatured = true;
+  if (query.onSale === "true") filter.$expr = { $gt: ["$labelPrice", "$price"] };
+  const minRating = Number(query.minRating);
+  if (minRating >= 1 && minRating <= 5) {
+    const rated = await Review.aggregate([{ $match: { hidden: false, deleted: false, status: "approved" } }, { $group: { _id: "$productId", rating: { $avg: "$rating" } } }, { $match: { rating: { $gte: minRating } } }]);
+    filter._id = { $in: rated.map((row) => row._id) };
+  }
+  return filter;
+}
+
 export async function getAllProducts(req, res) {
   try {
     const { page, limit, skip } = parsePagination(req, 24, 100);
-
-    const filter = isAdmin(req) ? {} : { isAvailable: { $ne: false } };
-
-    // Support optional category filtering
-    if (req.query.category && mongoose.Types.ObjectId.isValid(req.query.category)) {
-      filter.category = req.query.category;
-    }
-
-    const products = await Product.find(filter).populate("category", "name slug").sort({ createdAt: -1, _id: -1 }).skip(skip).limit(limit);
-
+    const filter = await catalogueFilter(req.query, isAdmin(req));
+    const sort = Object.hasOwn(SORTS, String(req.query.sort)) ? SORTS[req.query.sort] : SORTS.newest;
+    const products = await withRatings(await Product.find(filter).select(isAdmin(req) ? "+costPrice" : "").populate("category", "name slug").sort(sort).skip(skip).limit(limit));
     if (req.query.paginated === "true") {
       const total = await Product.countDocuments(filter);
       return res.json({ products, page, limit, total, totalPages: Math.ceil(total / limit) });
@@ -107,14 +192,54 @@ export async function getAllProducts(req, res) {
   }
 }
 
-// ==========================================
-// GET PRODUCT BY ID
-// ==========================================
+// Brands and price range for the catalogue filters.
+export async function getProductFacets(req, res) {
+  try {
+    const visible = VISIBLE;
+    const [brands, range] = await Promise.all([
+      Product.aggregate([{ $match: visible }, { $group: { _id: "$brand", count: { $sum: 1 } } }, { $sort: { _id: 1 } }]),
+      Product.aggregate([{ $match: visible }, { $group: { _id: null, min: { $min: "$price" }, max: { $max: "$price" } } }]),
+    ]);
+    return res.json({ brands: brands.map((row) => ({ name: row._id, count: row.count })), minPrice: range[0]?.min || 0, maxPrice: range[0]?.max || 0 });
+  } catch (error) {
+    logger.error("Error fetching facets", error);
+    return res.status(500).json({ success: false, message: "Error fetching filters" });
+  }
+}
+
+async function rankedProducts(match, limit) {
+  const rows = await Order.aggregate([{ $match: match }, { $unwind: "$items" }, { $group: { _id: "$items.productId", sold: { $sum: "$items.quantity" } } }, { $sort: { sold: -1, _id: 1 } }, { $limit: limit * 2 }]);
+  const products = await Product.find({ productId: { $in: rows.map((row) => row._id) }, ...VISIBLE }).populate("category", "name slug");
+  const rank = new Map(rows.map((row, index) => [row._id, index]));
+  return products.sort((a, b) => rank.get(a.productId) - rank.get(b.productId)).slice(0, limit);
+}
+
+// Everything the homepage shows, in one request, from real products and orders.
+export async function getHomeProducts(req, res) {
+  try {
+    const visible = VISIBLE;
+    const find = (filter) => Product.find({ ...visible, ...filter }).populate("category", "name slug").sort(SORTS.newest).limit(8);
+    const monthAgo = new Date(Date.now() - 30 * 86400000);
+    const lists = await Promise.all([
+      find({ isFeatured: true }),
+      find({}),
+      find({ $expr: { $gt: ["$labelPrice", "$price"] } }),
+      rankedProducts({ paymentStatus: "Paid", status: { $ne: "cancelled" } }, 8),
+      rankedProducts({ createdAt: { $gte: monthAgo }, status: { $nin: ["cancelled", "refunded"] } }, 8),
+    ]);
+    const [featured, newArrivals, onSale, bestSellers, trending] = await Promise.all(lists.map(withRatings));
+    return res.json({ featured, newArrivals, onSale, bestSellers, trending });
+  } catch (error) {
+    logger.error("Error fetching home products", error);
+    return res.status(500).json({ success: false, message: "Error fetching products" });
+  }
+}
+
 export async function getProductById(req, res) {
   try {
-    const product = await Product.findOne({ productId: req.params.productId }).populate("category", "name slug");
-    if (!product) return res.status(404).json({ success: false, message: "Product not found" });
-    return res.status(200).json(product);
+    const product = await Product.findOne({ productId: req.params.productId }).select(isAdmin(req) ? "+costPrice" : "").populate("category", "name slug");
+    if (!product || (product.isPublished === false && !isAdmin(req))) return res.status(404).json({ success: false, message: "Product not found" });
+    return res.status(200).json((await withRatings([product]))[0]);
   } catch (error) {
     logger.error("Error fetching product", error);
     return res.status(500).json({ success: false, message: "Error fetching product" });
@@ -139,6 +264,7 @@ export async function updateProduct(req, res) {
     if (Array.isArray(req.body.altName)) updateDTO.altName = req.body.altName.map(sanitizeText);
     if (req.body.description !== undefined) updateDTO.description = sanitizeHtml(req.body.description);
     if (req.body.brand !== undefined) updateDTO.brand = sanitizeText(req.body.brand);
+
 
     if (req.body.price !== undefined) {
       updateDTO.price = Math.max(0, Number(req.body.price) || 0);
@@ -187,11 +313,17 @@ export async function updateProduct(req, res) {
       updateDTO.category = req.body.category;
     }
 
+    Object.assign(updateDTO, readDetails(req.body));
+    // Stock of a product with options is always the sum of its options.
+    if (!updateDTO.variants && existingProduct.variants?.length) for (const field of ["stock", "price", "labelPrice"]) delete updateDTO[field];
+
     const updatedProduct = await Product.findOneAndUpdate({ productId: req.params.productId }, { $set: updateDTO }, { returnDocument: "after", runValidators: true }).populate("category", "name slug");
 
+    if (updateDTO.stock !== undefined) await logStock(updatedProduct, updateDTO.stock - existingProduct.stock, "adjustment", req.user.email);
     logger.info("Product updated", { productId: req.params.productId });
     return res.status(200).json({ success: true, message: "Product updated successfully", product: updatedProduct });
   } catch (error) {
+    if (badInput(res, error)) return;
     logger.error("Error updating product", error);
     return res.status(500).json({ success: false, message: "Error updating product" });
   }
@@ -237,11 +369,16 @@ export async function bulkAddProducts(req, res) {
     }
 
     const formattedProducts = await Promise.all(products.map((body, index) => formatProduct(body, index)));
-    const insertedProducts = await Product.insertMany(formattedProducts);
+    // All or nothing: one bad row must not leave half a file imported.
+    let insertedProducts;
+    await mongoose.connection.transaction(async (session) => { insertedProducts = await Product.insertMany(formattedProducts, { session }); });
+    for (const product of insertedProducts) await logStock(product, product.stock, "created", req.user.email);
 
     logger.info("Bulk products added", { count: insertedProducts.length });
     return res.status(201).json({ success: true, message: "Products added successfully", products: insertedProducts });
   } catch (error) {
+    if (badInput(res, error)) return;
+    if (error.message === "A valid category is required") return res.status(400).json({ success: false, message: "Every product needs a valid category." });
     logger.error("Error adding bulk products", error);
     return res.status(500).json({ success: false, message: "Error adding products" });
   }
@@ -272,6 +409,8 @@ export async function getTopSellingProducts(req, res) {
         },
       },
       { $unwind: "$productDetails" },
+      { $unset: "productDetails.costPrice" },
+      { $match: { "productDetails.isPublished": { $ne: false } } },
       {
         $lookup: {
           from: "categories",

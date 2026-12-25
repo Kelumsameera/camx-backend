@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { ORDER_STATUSES } from "../utils/orderStatus.js";
 
 // ======================================
 // ORDER ITEM SCHEMA
@@ -14,6 +15,8 @@ const orderItemSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    variantSku: { type: String, default: "" },
+    variantName: { type: String, default: "" },
     quantity: {
       type: Number,
       required: true,
@@ -107,7 +110,7 @@ const orderSchema = new mongoose.Schema(
 
     paymentStatus: {
       type: String,
-      enum: ["Pending", "Paid", "Failed", "Cancelled", "Chargedback"],
+      enum: ["Pending", "Paid", "Failed", "Cancelled", "Chargedback", "Refunded"],
       default: "Pending",
       index: true,
     },
@@ -165,9 +168,19 @@ const orderSchema = new mongoose.Schema(
     // STATUS
     status: {
       type: String,
-      enum: ["pending", "paid", "fulfilled", "cancelled", "COMPLETED"],
+      enum: ORDER_STATUSES,
       default: "pending",
       index: true,
+    },
+
+    statusHistory: [{ _id: false, status: String, actorEmail: String, note: String, at: { type: Date, default: Date.now } }],
+    courier: { type: String, default: "", trim: true, maxlength: 100 },
+    trackingNumber: { type: String, default: "", trim: true, maxlength: 100 },
+    couponCode: { type: String, default: null },
+    refundedAt: { type: Date },
+    returnRequest: {
+      type: new mongoose.Schema({ reason: { type: String, maxlength: 500 }, status: { type: String, enum: ["Requested", "Approved", "Rejected"], default: "Requested" }, requestedAt: { type: Date, default: Date.now }, resolvedAt: Date }, { _id: false }),
+      default: undefined,
     },
 
     // POS FIELDS
@@ -194,6 +207,7 @@ const orderSchema = new mongoose.Schema(
 // Indexes for fast lookup and dashboard analytics
 orderSchema.index({ userEmail: 1, createdAt: -1 });
 orderSchema.index({ createdAt: -1 });
+orderSchema.index({ couponCode: 1, userEmail: 1 }, { partialFilterExpression: { couponCode: { $type: "string" } } });
 orderSchema.index({ status: 1, createdAt: -1 });
 orderSchema.index({ idempotencyScope: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyScope: { $type: "string" }, idempotencyKey: { $type: "string" } } });
 orderSchema.index({ "bankTransfer.transferReference": 1 }, { unique: true, partialFilterExpression: { "bankTransfer.transferReference": { $type: "string" } } });

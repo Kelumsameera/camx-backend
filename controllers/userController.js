@@ -5,7 +5,8 @@ import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import axios from "axios";
 import dotenv from "dotenv";
-import nodemailer from "nodemailer";
+import { mailEnabled, sendMail } from "../utils/mailer.js";
+import { sanitizeText } from "../utils/xssSanitizer.js";
 import Otp from "../models/otp.js";
 import logger from "../utils/logger.js";
 import { isValidEmail, parsePagination } from "../middleware/validate.js";
@@ -16,19 +17,13 @@ dotenv.config();
 // Export isAdmin for controller backwards-compatibility
 export { isAdmin };
 
-// =========================
-// EMAIL TRANSPORTER
-// =========================
-const transporter = nodemailer.createTransport({
-  service: "gmail",
-  host: "smtp.gmail.com",
-  port: 587,
-  secure: false,
-  auth: {
-    user: process.env.EMAIL,
-    pass: process.env.GMAIL_APP_PASSWORD,
-  },
-});
+export function signToken(user) {
+  const { _id: id, email, firstName, lastName, role, isEmailVerified, image } = user;
+  return jwt.sign({ tokenVersion: user.tokenVersion ?? 0, id, email, firstName, lastName, role, isEmailVerified, image }, process.env.SECRET_KEY, { expiresIn: "24h" });
+}
+
+// Compared when no account exists so response time does not reveal registered emails.
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString("hex"), 10);
 
 // =========================
 // REGISTER / CREATE USER (CAMX-001)
@@ -45,6 +40,10 @@ export async function createUser(req, res) {
       });
     }
 
+    if (typeof firstName !== "string" || typeof lastName !== "string" || !sanitizeText(firstName) || !sanitizeText(lastName) || firstName.length > 80 || lastName.length > 80) {
+      return res.status(400).json({ success: false, message: "Please provide a valid name." });
+    }
+
     if (!isValidEmail(email)) {
       return res.status(400).json({
         success: false,
@@ -52,10 +51,10 @@ export async function createUser(req, res) {
       });
     }
 
-    if (typeof password !== "string" || password.length < 6) {
+    if (typeof password !== "string" || password.length < 8 || password.length > 72) {
       return res.status(400).json({
         success: false,
-        message: "Password must be at least 6 characters long.",
+        message: "Password must be 8 to 72 characters long.",
       });
     }
 
@@ -75,8 +74,8 @@ export async function createUser(req, res) {
     // SECURITY: Force role to 'customer'. Ignore any client-supplied role, isAdmin, or permissions
     const user = new User({
       email: normalizedEmail,
-      firstName: firstName.trim(),
-      lastName: lastName.trim(),
+      firstName: sanitizeText(firstName),
+      lastName: sanitizeText(lastName),
       password: hashedPassword,
       role: "customer", // Strict default role (CAMX-001)
       isBlocked: false,
@@ -86,6 +85,7 @@ export async function createUser(req, res) {
     await user.save();
 
     logger.info("New user registered successfully", { email: normalizedEmail });
+    if (mailEnabled()) issueCode(verifyKey(normalizedEmail), normalizedEmail, "Welcome to CAMX.lk - verify your email", "Thanks for registering. Your verification code is").catch((error) => logger.error("Welcome email failed", error));
 
     return res.status(201).json({
       success: true,
@@ -107,7 +107,7 @@ export async function loginUser(req, res) {
   try {
     const { email, password } = req.body;
 
-    if (!email || !password) {
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
       return res.status(400).json({
         success: false,
         message: "Email and password are required.",
@@ -119,11 +119,11 @@ export async function loginUser(req, res) {
     // Must explicitly select password because select: false is on schema
     const user = await User.findOne({ email: normalizedEmail }).select("+password");
 
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
-      });
+    // Same answer for an unknown email and a wrong password.
+    const isPasswordCorrect = await bcrypt.compare(password, user?.password || DUMMY_HASH);
+    if (!user || !isPasswordCorrect) {
+      logger.security("Failed login attempt", { email: normalizedEmail });
+      return res.status(401).json({ success: false, message: "Incorrect email or password." });
     }
 
     if (user.isBlocked) {
@@ -134,31 +134,7 @@ export async function loginUser(req, res) {
       });
     }
 
-    const isPasswordCorrect = await bcrypt.compare(password, user.password);
-
-    if (!isPasswordCorrect) {
-      logger.security("Invalid password login attempt", { email: normalizedEmail });
-      return res.status(401).json({
-        success: false,
-        message: "Invalid password",
-      });
-    }
-
-    const payload = {
-      tokenVersion: user.tokenVersion ?? 0,
-      id: user._id,
-      email: user.email,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      role: user.role,
-      isEmailVerified: user.isEmailVerified,
-      image: user.image,
-    };
-
-    // Use 24-hour token lifetime for security
-    const token = jwt.sign(payload, process.env.SECRET_KEY, {
-      expiresIn: "24h",
-    });
+    const token = signToken(user);
 
     logger.info("User logged in successfully", { email: normalizedEmail, role: user.role });
 
@@ -178,40 +154,36 @@ export async function loginUser(req, res) {
 }
 
 // =========================
-// GET USER PROFILE
-// =========================
-export function getUser(req, res) {
-  if (!req.user) {
-    return res.status(401).json({
-      success: false,
-      message: "Unauthorized",
-    });
-  }
-
-  return res.status(200).json(req.user);
-}
-
-// =========================
 // GOOGLE LOGIN (CAMX-012)
 // =========================
 export async function googleLogin(req, res) {
   try {
     const { token: googleToken } = req.body;
 
-    if (!googleToken) {
+    if (typeof googleToken !== "string" || !googleToken) {
       return res.status(400).json({
         success: false,
         message: "Google token is required",
       });
     }
 
+    // Only accept tokens Google issued to this app; otherwise a token from any other site would work.
+    if (process.env.GOOGLE_CLIENT_ID) {
+      const { data: info } = await axios.get("https://oauth2.googleapis.com/tokeninfo", { params: { access_token: googleToken }, timeout: 10000 });
+      if (info.aud !== process.env.GOOGLE_CLIENT_ID) {
+        logger.security("Google token issued to another application", {});
+        return res.status(401).json({ success: false, message: "Google login failed" });
+      }
+    } else logger.warn("GOOGLE_CLIENT_ID is not set: Google token audience is not verified");
+
     // Get Google profile
     const response = await axios.get("https://www.googleapis.com/oauth2/v3/userinfo", {
       headers: { Authorization: `Bearer ${googleToken}` },
+      timeout: 10000,
     });
 
     const googleData = response.data;
-    if (!googleData || !googleData.email) {
+    if (!googleData?.email || ![true, "true"].includes(googleData.email_verified)) {
       return res.status(400).json({
         success: false,
         message: "Invalid Google user data",
@@ -247,20 +219,13 @@ export async function googleLogin(req, res) {
       });
     }
 
-    const payload = {
-      tokenVersion: user.tokenVersion ?? 0,
-      id: user._id,
-      email: user.email,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      role: user.role,
-      isEmailVerified: true,
-      image: user.image,
-    };
+    // Whoever registered this address with a password never proved they own it. Google just did,
+    // so that password (and any session it opened) must stop working.
+    if (!user.isEmailVerified) {
+      user = await User.findByIdAndUpdate(user._id, { $set: { isEmailVerified: true, password: await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10) }, $inc: { tokenVersion: 1 } }, { returnDocument: "after" });
+    }
 
-    const token = jwt.sign(payload, process.env.SECRET_KEY, {
-      expiresIn: "24h",
-    });
+    const token = signToken(user);
 
     return res.status(200).json({
       success: true,
@@ -269,12 +234,48 @@ export async function googleLogin(req, res) {
       role: user.role,
     });
   } catch (error) {
-    logger.error("Google Login Error", error);
+    logger.error("Google Login Error", new Error(error.message)); // The original error carries the access token.
+    if ([400, 401].includes(error.response?.status)) return res.status(401).json({ success: false, message: "Google login failed" });
     return res.status(500).json({
       success: false,
       message: "Google login failed",
     });
   }
+}
+
+async function issueCode(key, email, subject, purpose) {
+  const code = crypto.randomInt(100000, 1000000).toString();
+  const otp = crypto.createHmac("sha256", process.env.SECRET_KEY).update(`${key}:${code}`).digest("hex");
+  const saved = await Otp.findOneAndUpdate({ email: key }, { $set: { otp, attempts: 0, createdAt: new Date() } }, { upsert: true, returnDocument: "after", timestamps: false, overwriteImmutable: true });
+  try { await sendMail({ to: email, subject, text: `${purpose}: ${code}. This code expires in 10 minutes.` }); }
+  catch (error) { await Otp.deleteOne({ _id: saved._id }); throw error; }
+}
+
+// Verification codes use their own key so they can never be used to reset a password.
+const verifyKey = (email) => `verify:${email}`;
+
+export async function sendVerification(req, res) {
+  if (req.user.isEmailVerified) return res.json({ success: true, message: "Your email is already verified." });
+  if (!mailEnabled()) return res.status(503).json({ success: false, message: "Verification email is unavailable right now." });
+  try {
+    const key = verifyKey(req.user.email);
+    if (await Otp.exists({ email: key, createdAt: { $gt: new Date(Date.now() - 60000) } })) return res.status(429).json({ success: false, message: "Please wait a minute before asking for another code." });
+    await issueCode(key, req.user.email, "Verify your CAMX.lk email", "Your verification code is");
+    return res.json({ success: true, message: "We sent a code to your email." });
+  } catch (error) { logger.error("Verification email failed", error); return res.status(500).json({ success: false, message: "Unable to send the code." }); }
+}
+
+export async function verifyEmail(req, res) {
+  const { code } = req.body;
+  if (typeof code !== "string" || !/^\d{6}$/.test(code.trim())) return res.status(400).json({ success: false, message: "Enter the 6-digit code." });
+  try {
+    const key = verifyKey(req.user.email);
+    const attempt = await Otp.findOneAndUpdate({ email: key, createdAt: { $gt: new Date(Date.now() - 600000) }, attempts: { $lt: 5 } }, { $inc: { attempts: 1 } }, { returnDocument: "after" }).select("+otp");
+    const hash = crypto.createHmac("sha256", process.env.SECRET_KEY).update(`${key}:${code.trim()}`).digest("hex");
+    if (!attempt || attempt.otp !== hash) return res.status(400).json({ success: false, message: "That code is wrong or has expired." });
+    await Promise.all([User.updateOne({ _id: req.user._id }, { $set: { isEmailVerified: true } }), Otp.deleteOne({ _id: attempt._id })]);
+    return res.json({ success: true, message: "Email verified." });
+  } catch (error) { logger.error("Email verification failed", error); return res.status(500).json({ success: false, message: "Unable to verify your email." }); }
 }
 
 // =========================
@@ -288,26 +289,13 @@ export async function sendOtp(req, res) {
       return res.status(400).json({ success: false, message: "Invalid email address" });
     }
 
-    const user = await User.findOne({ email });
-    if (!user) {
-      return res.status(404).json({ success: false, message: "User not found" });
-    }
-
-    if (!process.env.EMAIL || !process.env.GMAIL_APP_PASSWORD) return res.status(503).json({ message: "Password reset email is unavailable." });
-    const otpCode = crypto.randomInt(100000, 1000000).toString();
-    const otpHash = crypto.createHmac("sha256", process.env.SECRET_KEY).update(`${email}:${otpCode}`).digest("hex");
-    const newOtp = await Otp.findOneAndUpdate({ email }, { $set: { otp: otpHash, attempts: 0, createdAt: new Date() } }, { upsert: true, returnDocument: "after", timestamps: false, overwriteImmutable: true });
-
-    const message = {
-      from: process.env.EMAIL,
-      to: email,
-      subject: "Your CAMX OTP Code",
-      text: `Your OTP verification code is: ${otpCode}. This code will expire in 10 minutes.`,
-    };
-
-    try { await transporter.sendMail(message); }
-    catch (error) { await Otp.deleteOne({ _id: newOtp._id }); throw error; }
-    return res.status(200).json({ success: true, message: "OTP sent successfully" });
+    if (!mailEnabled()) return res.status(503).json({ message: "Password reset email is unavailable. Please contact us." });
+    // Same answer whether or not the account exists.
+    const sent = { success: true, message: "If that email has an account, a code is on its way." };
+    if (!(await User.exists({ email }))) return res.json(sent);
+    if (await Otp.exists({ email, createdAt: { $gt: new Date(Date.now() - 60000) } })) return res.json(sent);
+    await issueCode(email, email, "Your CAMX OTP Code", "Your password reset code is");
+    return res.json(sent);
   } catch (error) {
     logger.error("Error in sendOtp", error);
     return res.status(500).json({ success: false, message: "Internal server error" });
@@ -325,11 +313,11 @@ export async function validateOTPAndUpdatePassword(req, res) {
       return res.status(400).json({ success: false, message: "Email, OTP, and new password are required." });
     }
 
-    if (typeof newPassword !== "string" || newPassword.length < 6) {
-      return res.status(400).json({ success: false, message: "New password must be at least 6 characters long." });
+    if (typeof newPassword !== "string" || newPassword.length < 8) {
+      return res.status(400).json({ success: false, message: "New password must be 8 to 72 characters long." });
     }
 
-    if (!isValidEmail(email) || typeof otp !== "string" || !/^\d{6}$/.test(otp.trim()) || newPassword.length > 200) return res.status(400).json({ message: "Invalid reset details." });
+    if (!isValidEmail(email) || typeof otp !== "string" || !/^\d{6}$/.test(otp.trim()) || newPassword.length > 72) return res.status(400).json({ message: "Invalid reset details." });
     const normalizedEmail = email.trim().toLowerCase();
     const otpHash = crypto.createHmac("sha256", process.env.SECRET_KEY).update(`${normalizedEmail}:${otp.trim()}`).digest("hex");
     const cutoff = new Date(Date.now() - 600000);
@@ -352,7 +340,7 @@ export async function validateOTPAndUpdatePassword(req, res) {
     return res.status(200).json({ success: true, message: "Password updated successfully" });
   } catch (error) {
     logger.error("Error in validateOTPAndUpdatePassword", error);
-    return res.status(error.statusCode || 500).json({ success: false, message: "Internal server error" });
+    return res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "Internal server error" });
   }
 }
 
@@ -399,7 +387,7 @@ export async function updateUserStatus(req, res) {
   const email = req.params.email?.trim().toLowerCase();
   const { isBlocked } = req.body;
 
-  if (isBlocked === undefined) {
+  if (typeof isBlocked !== "boolean") {
     return res.status(400).json({
       success: false,
       message: "isBlocked boolean value is required",

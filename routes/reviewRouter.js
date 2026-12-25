@@ -11,6 +11,7 @@ import {
   adminDeleteReview,
   adminRestoreReview,
   getProductRating,
+  getFeaturedReviews,
 } from "../controllers/reviewController.js";
 import { requireAdmin } from "../middleware/auth.js";
 import { reviewLimiter } from "../middleware/rateLimiter.js";
@@ -22,6 +23,7 @@ const reviewRouter = express.Router();
 // =====================================
 
 reviewRouter.get("/product/:productId", getAllReviews);
+reviewRouter.get("/featured", getFeaturedReviews);
 reviewRouter.get("/rating/:productId", getProductRating);
 
 // =====================================

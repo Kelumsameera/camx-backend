@@ -1,233 +1,78 @@
-import crypto from "crypto";
 import Order from "../models/Order.js";
-import Product from "../models/Product.js";
 import logger from "../utils/logger.js";
-import { isAdmin } from "../middleware/auth.js";
+import { notifyOrder } from "../utils/mailer.js";
+import { releaseUnpaidOrder } from "../utils/orderTransactions.js";
+import { CURRENCY, formatAmount, payhereConfig, paymentHash, validSignature } from "../utils/payhere.js";
 
-const CURRENCY = "LKR";
-
-function formatAmount(value) {
-  // PayHere requires exactly 2 decimals, no thousand separators, e.g. "7900.00"
-  return Number(value).toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-    useGrouping: false,
-  });
+export function paymentMethods(req, res) {
+  const config = payhereConfig();
+  return res.json({ payhere: Boolean(config), sandbox: Boolean(config?.sandbox) });
 }
 
-function md5(input) {
-  return crypto.createHash("md5").update(input).digest("hex").toUpperCase();
-}
-
-// Restore stock if card payment fails or is cancelled
-async function restoreStock(order) {
-  if (order.stockRestored) return;
-
-  await Promise.all(
-    order.items.map(async (item) => {
-      const updated = await Product.findOneAndUpdate({ productId: item.productId }, { $inc: { stock: item.quantity }, $set: { isAvailable: true } });
-      if (!updated) {
-        logger.warn("Could not find product to restore stock", { productId: item.productId });
-      }
-    }),
-  );
-}
-
-// =========================================================
-// POST /api/payments/payhere/hash (CAMX-006)
-// =========================================================
-export const generateHash = async (req, res) => {
+// Fields the browser posts to PayHere. The amount always comes from the stored order.
+export async function startPayhere(req, res) {
+  const config = payhereConfig();
+  if (!config) return res.status(503).json({ success: false, message: "Card payment is currently unavailable." });
+  const { orderId, email } = req.body;
+  if (typeof orderId !== "string" || typeof email !== "string") return res.status(400).json({ success: false, message: "Order ID and email are required." });
   try {
-    const { orderId } = req.body;
-    const merchantId = process.env.PAYHERE_MERCHANT_ID;
-    const merchantSecret = process.env.PAYHERE_MERCHANT_SECRET;
-    const sandbox = process.env.PAYHERE_SANDBOX === "true";
-
-    if (!orderId) {
-      return res.status(400).json({ success: false, message: "orderId is required" });
-    }
-
-    if (!merchantId || !merchantSecret) {
-      logger.error("PayHere merchant credentials are not configured in environment");
-      return res.status(500).json({ success: false, message: "Payment gateway not configured" });
-    }
-
-    // Find order by Mongo _id or custom orderId
-    const order = await Order.findOne({
-      $or: [{ _id: orderId.match(/^[0-9a-fA-F]{24}$/) ? orderId : null }, { orderId }],
-    });
-
-    if (!order) {
-      return res.status(404).json({ success: false, message: "Order not found" });
-    }
-
-    // Authorization: If user is authenticated, ensure order ownership or admin
-    if (req.user && !isAdmin(req)) {
-      if (order.userEmail && req.user.email.toLowerCase() !== order.userEmail.toLowerCase()) {
-        return res.status(403).json({ success: false, message: "Forbidden: Not authorized for this order" });
-      }
-    }
-
-    // Reset status to pending for CARD payment attempts if not already paid
-    if (order.paymentMethod === "CARD" && order.paymentStatus !== "Paid") {
-      order.status = "pending";
-      order.paymentStatus = "Pending";
-      await order.save();
-    }
-
-    // Authoritative amount read directly from DB order record
+    const order = await Order.findOne({ orderId, email: email.trim().toLowerCase(), paymentMethod: "CARD" });
+    if (!order) return res.status(404).json({ success: false, message: "Order not found." });
+    if (order.status !== "pending" || order.paymentStatus !== "Pending") return res.status(409).json({ success: false, message: "This order can no longer be paid. Please place a new order." });
     const amount = formatAmount(order.total);
-    const secretHash = md5(merchantSecret);
-    const hash = md5(`${merchantId}${order._id}${amount}${CURRENCY}${secretHash}`);
-
-    const fullName = (order.name || "Customer").trim();
-    const [firstName, ...rest] = fullName.split(" ");
-
-    return res.status(200).json({
-      sandbox,
-      merchant_id: merchantId,
-      order_id: String(order._id),
-      amount,
-      currency: CURRENCY,
-      hash,
-      first_name: firstName || "Customer",
-      last_name: rest.join(" ") || "-",
-      email: order.email,
-      phone: order.phone,
-      address: order.address,
-      city: order.city,
+    const [firstName, ...rest] = order.name.split(" ");
+    const back = `${config.storeUrl}/track-order?order=${encodeURIComponent(order.orderId)}`;
+    return res.json({
+      action: config.sandbox ? "https://sandbox.payhere.lk/pay/checkout" : "https://www.payhere.lk/pay/checkout",
+      fields: {
+        merchant_id: config.merchantId, return_url: `${back}&payment=return`, cancel_url: `${back}&payment=cancelled`, notify_url: config.notifyUrl,
+        order_id: order.orderId, items: `CAMX order ${order.orderId}`, currency: CURRENCY, amount, hash: paymentHash(config, order.orderId, amount),
+        first_name: firstName, last_name: rest.join(" ") || "-", email: order.email, phone: order.phone, address: order.address, city: order.city, country: "Sri Lanka",
+      },
     });
   } catch (error) {
-    logger.error("PayHere hash generation error", error);
-    return res.status(500).json({ success: false, message: "Failed to generate payment hash" });
+    logger.error("PayHere start failed", error);
+    return res.status(500).json({ success: false, message: "Unable to start the payment." });
   }
-};
+}
 
-// =========================================================
-// POST /api/payments/payhere/notify (CAMX-007)
-// =========================================================
-export const handleNotify = async (req, res) => {
-  try {
-    const { merchant_id, order_id, payment_id, payhere_amount, payhere_currency, status_code, md5sig, method } = req.body;
-
-    const merchantSecret = process.env.PAYHERE_MERCHANT_SECRET;
-
-    if (!merchantSecret) {
-      logger.error("PAYHERE_MERCHANT_SECRET missing — cannot verify notify callback");
-      return res.status(200).send("OK");
-    }
-
-    // 1. Signature Verification
-    const secretHash = md5(merchantSecret);
-    const localSig = md5(`${merchant_id}${order_id}${payhere_amount}${payhere_currency}${status_code}${secretHash}`);
-
-    if (localSig !== md5sig) {
-      logger.security("PayHere notify: signature mismatch — possible spoofed request", {
-        order_id,
-        merchant_id,
-      });
-      return res.status(200).send("OK");
-    }
-
-    // 2. Load Order from DB
-    const order = await Order.findOne({
-      $or: [{ _id: order_id.match(/^[0-9a-fA-F]{24}$/) ? order_id : null }, { orderId: order_id }],
-    });
-
-    if (!order) {
-      logger.warn("PayHere notify: order not found in DB", { order_id });
-      return res.status(200).send("OK");
-    }
-
-    // 3. Validate Amount & Currency matches DB record authoritatively
-    const expectedAmount = formatAmount(order.total);
-    if (payhere_amount !== expectedAmount || payhere_currency !== CURRENCY) {
-      logger.security("PayHere notify: Amount or currency tampering detected", {
-        orderId: order._id,
-        receivedAmount: payhere_amount,
-        expectedAmount,
-        receivedCurrency: payhere_currency,
-      });
-      return res.status(200).send("OK");
-    }
-
-    const paymentStatusMap = {
-      2: "Paid",
-      0: "Pending",
-      "-1": "Cancelled",
-      "-2": "Failed",
-      "-3": "Chargedback",
-    };
-
-    const newPaymentStatus = paymentStatusMap[String(status_code)] || "Pending";
-
-    // Idempotency: Ignore if already marked as Paid
-    if (order.paymentStatus === "Paid" && newPaymentStatus === "Paid") {
-      logger.info("PayHere notify: duplicate payment confirmation ignored", { orderId: order._id });
-      return res.status(200).send("OK");
-    }
-
-    order.paymentStatus = newPaymentStatus;
-    order.payhere = {
-      paymentId: payment_id,
-      method,
-      statusCode: String(status_code),
-    };
-
-    if (newPaymentStatus === "Paid") {
-      order.status = "paid";
-    }
-
-    // Payment failed / cancelled / chargedback -> Restore inventory safely once
-    const isDeadEnd = ["Failed", "Cancelled", "Chargedback"].includes(newPaymentStatus);
-    if (isDeadEnd && order.paymentMethod === "CARD" && !order.stockRestored) {
-      await restoreStock(order);
-      order.stockRestored = true;
-      order.status = "cancelled";
-    }
-
-    await order.save();
-    logger.info("PayHere notify processed successfully", { orderId: order._id, paymentStatus: newPaymentStatus });
-
-    return res.status(200).send("OK");
-  } catch (error) {
-    logger.error("PayHere notify error", error);
-    return res.status(200).send("OK");
+// Server-to-server callback: the only thing that can mark a card order as paid.
+export async function payhereNotify(req, res) {
+  const config = payhereConfig();
+  if (!config) return res.status(503).send("Unavailable");
+  const body = req.body || {};
+  if (!validSignature(config, body)) {
+    logger.security("PayHere callback rejected: bad signature", { orderId: String(body.order_id || "").slice(0, 100) });
+    return res.status(400).send("Invalid signature");
   }
-};
-
-// =========================================================
-// GET /api/payments/payhere/status/:orderId (CAMX-008)
-// =========================================================
-export const getPaymentStatus = async (req, res) => {
   try {
-    const { orderId } = req.params;
-
-    const order = await Order.findOne({
-      $or: [{ _id: orderId.match(/^[0-9a-fA-F]{24}$/) ? orderId : null }, { orderId }],
-    }).select("paymentStatus status total userEmail");
-
-    if (!order) {
-      return res.status(404).json({ success: false, message: "Order not found" });
+    const order = await Order.findOne({ orderId: String(body.order_id), paymentMethod: "CARD" });
+    if (!order) return res.status(404).send("Unknown order");
+    if (body.payhere_amount !== formatAmount(order.total) || body.payhere_currency !== CURRENCY) {
+      logger.security("PayHere callback rejected: amount mismatch", { orderId: order.orderId });
+      return res.status(400).send("Amount mismatch");
     }
-
-    // Authorization: User must be owner of the order or Admin
-    if (req.user && !isAdmin(req)) {
-      if (order.userEmail && req.user.email.toLowerCase() !== order.userEmail.toLowerCase()) {
-        return res.status(403).json({ success: false, message: "Forbidden: Not authorized to view this payment status" });
+    const payhere = { paymentId: String(body.payment_id || ""), method: String(body.method || ""), statusCode: String(body.status_code) };
+    if (payhere.statusCode === "2") {
+      const paid = await Order.findOneAndUpdate(
+        { orderId: order.orderId, status: "pending", paymentStatus: "Pending" },
+        { $set: { status: "paid", paymentStatus: "Paid", paidAt: new Date(), payhere }, $push: { statusHistory: { status: "paid", at: new Date() } } },
+        { returnDocument: "after" },
+      );
+      if (paid) notifyOrder(paid);
+      else if (order.payhere?.paymentId !== payhere.paymentId || order.paymentStatus !== "Paid") {
+        // Money arrived for an order that was already released or paid: staff must refund it.
+        await Order.updateOne({ orderId: order.orderId }, { $push: { paymentAudit: { actorEmail: "payhere", reason: `Unexpected payment ${payhere.paymentId}; refund required`, verifiedAmount: order.total, at: new Date() } } });
+        logger.security("PayHere payment needs manual refund", { orderId: order.orderId });
       }
+    } else if (["-1", "-2"].includes(payhere.statusCode)) {
+      await releaseUnpaidOrder(order.orderId, payhere.statusCode === "-1" ? "Payment cancelled" : "Payment failed");
+    } else if (payhere.statusCode === "-3") {
+      await Order.updateOne({ orderId: order.orderId, paymentStatus: "Paid" }, { $set: { paymentStatus: "Chargedback", payhere }, $push: { paymentAudit: { actorEmail: "payhere", reason: "Chargeback", verifiedAmount: order.total, at: new Date() } } });
     }
-
-    return res.status(200).json({
-      success: true,
-      paymentStatus: order.paymentStatus,
-      status: order.status,
-      total: order.total,
-    });
+    return res.send("OK");
   } catch (error) {
-    logger.error("PayHere status check error", error);
-    return res.status(500).json({ success: false, message: "Failed to check payment status" });
+    logger.error("PayHere callback failed", error);
+    return res.status(500).send("Retry"); // PayHere retries, and every branch above is safe to repeat.
   }
-};
-
-export default { generateHash, handleNotify, getPaymentStatus };
+}

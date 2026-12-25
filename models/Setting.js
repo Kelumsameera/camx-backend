@@ -1,0 +1,29 @@
+import mongoose from "mongoose";
+
+const text = (maxlength) => ({ type: String, default: "", trim: true, maxlength });
+
+// A single document (key: "store") holds the public storefront settings.
+const settingSchema = new mongoose.Schema(
+  {
+    key: { type: String, default: "store", unique: true },
+    announcement: text(160),
+    promoTitle: text(100),
+    promoText: text(240),
+    promoLink: text(300),
+    contactPhone: text(30),
+    contactEmail: text(254),
+    contactAddress: text(200),
+    shipping: {
+      flatRate: { type: Number, min: 0 },
+      freeThreshold: { type: Number, min: 0, default: null },
+      districtRates: { type: Map, of: Number },
+    },
+    facebook: text(300),
+    instagram: text(300),
+    youtube: text(300),
+    linkedin: text(300),
+  },
+  { timestamps: true },
+);
+
+export default mongoose.models.Setting || mongoose.model("Setting", settingSchema);

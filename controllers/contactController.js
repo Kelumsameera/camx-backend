@@ -19,6 +19,10 @@ export async function createContact(req, res) {
       });
     }
 
+    if ([name, subject, message].some((value) => typeof value !== "string") || name.length > 120 || subject.length > 200 || message.length > 5000) {
+      return res.status(400).json({ success: false, message: "Please shorten your message and try again." });
+    }
+
     if (!isValidEmail(email)) {
       return res.status(400).json({
         success: false,

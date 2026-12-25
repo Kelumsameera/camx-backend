@@ -14,6 +14,8 @@ function createLimiter(windowMs, max, message) {
     max,
     standardHeaders: true,
     legacyHeaders: false,
+    // The storefront server renders pages for many visitors from one IP address.
+    skip: (req) => req.method === "GET" && Boolean(process.env.STOREFRONT_KEY) && req.get("x-storefront-key") === process.env.STOREFRONT_KEY,
     message: {
       success: false,
       message: message || "Too many requests. Please try again later.",
@@ -34,6 +36,15 @@ export const checkoutLimiter = createLimiter(
   30, // max 30 requests per IP
   "Too many checkout attempts. Please try again in a few minutes.",
 );
+
+// Prices are quoted again on every cart change, so this must not use up the checkout allowance.
+export const quoteLimiter = createLimiter(15 * 60 * 1000, 300, "Too many requests. Please try again in a few minutes.");
+
+// Stops order numbers being guessed through the tracking form.
+export const trackLimiter = createLimiter(15 * 60 * 1000, 30, "Too many tracking attempts. Please try again in a few minutes.");
+
+// Till sales come from one signed-in shop address.
+export const posLimiter = createLimiter(15 * 60 * 1000, 300, "Too many sales in a short time. Please wait a moment.");
 
 // Rate limiter for Reviews and Review Voting
 export const reviewLimiter = createLimiter(
