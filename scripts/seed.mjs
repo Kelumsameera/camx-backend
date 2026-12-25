@@ -17,7 +17,7 @@ try {
 
   const password = await bcrypt.hash(process.env.DEV_SEED_PASSWORD || "Local-Dev-Only-1", 10);
   const user = (email, firstName, role) => ({ email, firstName, lastName: "Sample", role, password, isEmailVerified: true });
-  await User.create([user("admin@camx.test", "Admin", "admin"), user("manager@camx.test", "Manager", "manager"), user("cashier@camx.test", "Cashier", "cashier"), user("support@camx.test", "Support", "support"), user("buyer@camx.test", "Buyer", "customer")]);
+  await User.create([user("admin@camx.test", "Admin", "admin"), user("manager@camx.test", "Manager", "manager"), user("cashier@camx.test", "Cashier", "cashier"), user("support@camx.test", "Support", "support"), user("buyer@camx.test", "Buyer", "customer"), user("shopper@camx.test", "Shopper", "customer")]);
 
   const [cameras, accessories] = await Category.create([{ name: "Sample Cameras", slug: "sample-cameras" }, { name: "Sample Accessories", slug: "sample-accessories" }]);
   const image = (text) => `https://placehold.co/800x800/png?text=${encodeURIComponent(text)}`;

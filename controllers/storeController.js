@@ -1,15 +1,18 @@
 import Setting from "../models/Setting.js";
 import Subscriber from "../models/Subscriber.js";
+import { can } from "../middleware/auth.js";
 import { isValidEmail, parsePagination } from "../middleware/validate.js";
 import { sanitizeText } from "../utils/xssSanitizer.js";
 import logger from "../utils/logger.js";
 
 const TEXT_FIELDS = ["announcement", "promoTitle", "promoText", "contactPhone", "contactEmail", "contactAddress"];
+// Public identifiers only. The strict formats matter: these values end up in script addresses and page headers.
+const MARKETING = { ga4: /^G-[A-Z0-9]{4,15}$/, googleAds: /^AW-\d{6,15}$/, googleAdsPurchase: /^[\w-]{6,60}$/, metaPixel: /^\d{10,20}$/, googleVerification: /^[\w=-]{20,100}$/, metaVerification: /^[a-z0-9]{20,100}$/ };
 const URL_FIELDS = ["facebook", "instagram", "youtube", "linkedin"];
 
 function publicSettings(setting) {
   const shipping = setting?.shipping?.flatRate === undefined ? null : { flatRate: setting.shipping.flatRate, freeThreshold: setting.shipping.freeThreshold ?? null, districtRates: Object.fromEntries(setting.shipping.districtRates || []) };
-  return { ...Object.fromEntries([...TEXT_FIELDS, "promoLink", ...URL_FIELDS].map((field) => [field, setting?.[field] || ""])), shipping };
+  return { ...Object.fromEntries([...TEXT_FIELDS, "promoLink", ...URL_FIELDS].map((field) => [field, setting?.[field] || ""])), shipping, marketing: Object.fromEntries(Object.keys(MARKETING).map((name) => [name, setting?.marketing?.[name] || ""])) };
 }
 
 export async function getSettings(req, res) {
@@ -28,6 +31,15 @@ export async function updateSettings(req, res) {
   if (URL_FIELDS.some((field) => update[field] && !/^https:\/\//i.test(update[field]))) return res.status(400).json({ message: "Social links must start with https://" });
   if (update.promoLink && !/^(\/(?!\/)|https:\/\/)/i.test(update.promoLink)) return res.status(400).json({ message: "The promotion link must start with / or https://" });
   if (update.contactEmail && !isValidEmail(update.contactEmail)) return res.status(400).json({ message: "Enter a valid contact email." });
+  if (req.body.marketing) {
+    if (!can(req, "settings")) return res.status(403).json({ message: "Only an administrator can change tracking tags." });
+    for (const [name, format] of Object.entries(MARKETING)) {
+      const value = req.body.marketing[name];
+      if (value === undefined) continue;
+      if (typeof value !== "string" || (value.trim() && !format.test(value.trim()))) return res.status(400).json({ message: `That is not a valid value for ${name}.` });
+      update[`marketing.${name}`] = value.trim();
+    }
+  }
   if (req.body.shipping) {
     const { flatRate, freeThreshold = null, districtRates = {} } = req.body.shipping;
     const amount = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1000000;

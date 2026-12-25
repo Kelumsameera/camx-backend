@@ -19,6 +19,7 @@ const settingSchema = new mongoose.Schema(
       districtRates: { type: Map, of: Number },
     },
     receipt: { width: { type: Number, enum: [58, 80] }, header: { type: String, maxlength: 600 }, footer: { type: String, maxlength: 600 }, showBarcode: Boolean },
+    marketing: { ga4: text(20), googleAds: text(20), googleAdsPurchase: text(60), metaPixel: text(20), googleVerification: text(100), metaVerification: text(100) },
     facebook: text(300),
     instagram: text(300),
     youtube: text(300),

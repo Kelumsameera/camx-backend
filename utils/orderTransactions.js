@@ -94,7 +94,14 @@ export function prepareCheckout(req, paymentMethod, bankTransfer) {
     if (!/^\+?[\d\s()-]{9,20}$/.test(customer.phone)) throw new OrderError(400, "Please provide a valid phone number.");
   }
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ items, ...(Object.keys(serials).length ? { serials } : {}), customer, paymentMethod, discountPercent, expectedTotal, ...(couponCode ? { couponCode } : {}), bankTransfer: bankTransfer ? { transferReference: bankTransfer.transferReference, transferDate: bankTransfer.transferDate, transferredAmount: bankTransfer.transferredAmount, proofName: bankTransfer.proofName } : null })).digest("hex");
-  return { key, scope, fingerprint, items, serials, customer, discountPercent, couponCode, expectedTotal, paymentMethod, bankTransfer, isPOS: channel === "pos", userEmail: req.user?.email?.toLowerCase() || null };
+  return { key, scope, fingerprint, items, serials, customer, discountPercent, couponCode, expectedTotal, paymentMethod, bankTransfer, isPOS: channel === "pos", attribution: channel === "pos" ? undefined : readAttribution(req.body.attribution), userEmail: req.user?.email?.toLowerCase() || null };
+}
+
+function readAttribution(value) {
+  if (!value || typeof value !== "object") return undefined;
+  // Unusable values are dropped: marketing data must never stop an order.
+  const entries = ["source", "medium", "campaign", "term", "content"].flatMap((name) => (typeof value[name] === "string" && /^[\p{L}\p{N} ._|+/:-]{1,100}$/u.test(value[name].trim()) ? [[name, value[name].trim()]] : []));
+  return entries.some(([name]) => name === "source") ? Object.fromEntries(entries) : undefined;
 }
 
 function replay(order, checkout) {
@@ -164,6 +171,7 @@ export async function createOrderTransaction(checkout) {
       const order = new Order({
         orderId, tillSession: till?._id || null,
         ...identity, requestFingerprint: checkout.fingerprint,
+        attribution: checkout.attribution,
         ...checkout.customer, userEmail: checkout.userEmail,
         paymentMethod: checkout.paymentMethod, bankTransfer: checkout.bankTransfer,
         status: checkout.isPOS ? "COMPLETED" : "pending", paymentStatus: checkout.isPOS ? "Paid" : "Pending",

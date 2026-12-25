@@ -190,6 +190,9 @@ const orderSchema = new mongoose.Schema(
       default: undefined,
     },
 
+    // Which campaign brought the shopper, kept only when they accepted analytics.
+    attribution: { type: new mongoose.Schema({ source: String, medium: String, campaign: String, term: String, content: String }, { _id: false }), default: undefined },
+
     // POS FIELDS
     customerName: {
       type: String,

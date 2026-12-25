@@ -31,7 +31,7 @@ function adminOrder(order) {
 
 // Customers never receive staff identities, audit notes or checkout internals.
 function customerOrder(order) {
-  const { idempotencyKey, idempotencyScope, requestFingerprint, paymentAudit, cancelledBy, tillSession, statusHistory, bankTransfer, __v, ...rest } = order.toObject();
+  const { idempotencyKey, idempotencyScope, requestFingerprint, paymentAudit, cancelledBy, tillSession, attribution, statusHistory, bankTransfer, __v, ...rest } = order.toObject();
   return {
     ...rest,
     statusHistory: (statusHistory || []).map(({ status, at }) => ({ status, at })),
@@ -440,7 +440,8 @@ export async function getComprehensiveAnalytics(req, res) {
     const totalCustomers = await User.countDocuments({ role: { $in: ["user", "customer"] } });
     const lowStock = await Product.find({ stock: { $lte: 5 } }).sort({ stock: 1, name: 1 }).limit(10).select("productId name stock images");
     const statusCounts = Object.fromEntries((await Order.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }])).map((row) => [row._id, row.count]));
-    return res.status(200).json({ overall, daily, bestSellers, growthData, totalProducts, totalCustomers, lowStock, statusCounts });
+    const sources = await Order.aggregate([{ $match: { "attribution.source": { $exists: true }, status: { $ne: "cancelled" } } }, { $group: { _id: { source: "$attribution.source", medium: "$attribution.medium", campaign: "$attribution.campaign" }, orders: { $sum: 1 }, total: { $sum: "$total" } } }, { $sort: { total: -1 } }, { $limit: 20 }, { $project: { _id: 0, source: "$_id.source", medium: "$_id.medium", campaign: "$_id.campaign", orders: 1, total: 1 } }]);
+    return res.status(200).json({ overall, daily, bestSellers, growthData, totalProducts, totalCustomers, lowStock, statusCounts, sources });
   } catch (error) {
     logger.error("COMPREHENSIVE ANALYTICS ERROR", error);
     return res.status(500).json({ success: false, message: "Error fetching analytics" });
