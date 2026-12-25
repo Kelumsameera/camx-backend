@@ -4,7 +4,7 @@ Express 5 + MongoDB API for CAMX e-commerce, including customers, products, orde
 
 ## Tech stack
 
-Node.js, Express, Mongoose, JWT authentication, Helmet, rate limiting, Nodemailer and MongoDB.
+Node.js, Express 5, Mongoose, cookie sessions, Helmet, rate limiting, Nodemailer and MongoDB (replica set).
 
 ## Setup
 
@@ -31,13 +31,19 @@ The API base URL for local development is typically `http://localhost:5000/api`.
 | `/api/analytics` | Analytics |
 | `/api/contacts` | Contact enquiries |
 | `/api/categories` | Categories |
-| `/api/payments` | Payment integration |
+| `/api/payments` | PayHere, payment ledger and refunds |
+| `/api/content` | Page content, drafts and previews |
+| `/api/quotes` | Quotations |
+| `/api/support` | Tickets, warranty claims and returns |
+| `/api/inventory`, `/api/purchasing`, `/api/pos` | Stock, purchase orders and tills |
+| `/api/emails` | Email queue and templates |
+| `/api/settings` | Shop settings |
 
 See the route files under `routes/` for exact methods, permission guards and request shapes.
 
 ## Environment configuration
 
-Use `.env.example` as a guide for `PORT`, `MONGO_URI`, `SECRET_KEY`, `CORS_ALLOWED_ORIGINS`, email configuration and payment integration values. Never commit real credentials. Only enable payment providers and gateways after verifying current business requirements and provider credentials.
+`.env.example` explains every variable. `npm run check:env` lists what a server still needs, without printing any value. Never commit real credentials. Only enable payment providers and gateways after verifying current business requirements and provider credentials.
 
 ## Transactional checkout and cancellation
 
@@ -85,7 +91,13 @@ Specification `featureData` supports safe HTML tables and structured JSON featur
 ## Authentication and deployment
 `npm start` runs Node; `npm run dev` runs nodemon. Startup validates MONGO_URI/SECRET_KEY/PORT and connects MongoDB before listening. Production requires a strong SECRET_KEY (32+ characters) and explicit CORS_ALLOWED_ORIGINS. `TRUST_PROXY_HOPS` defaults to 0; set it to the verified reverse proxy hop count, never an arbitrary trust-all value. `/health/live` checks the process; `/health/ready` performs a database ping and returns 503 when unavailable.
 
-Authenticated requests require an active database account and use its current role/block status. Database failure returns 503. Password resets generate cryptographic six-digit OTPs, store keyed hashes, enforce ten-minute expiry independently of TTL cleanup, and cap attempts at five per issuance. OTP consumption and password/token-version update commit in one transaction. Existing sessions expire after reset; older plaintext reset codes must be reissued. Email sending requires EMAIL/GMAIL_APP_PASSWORD. Actual email delivery and production proxy/deployment have not been tested.
+**Sessions.** Signing in sets an `HttpOnly` cookie with a random secret; the database keeps only its hash. Every change also needs the `X-XSRF-TOKEN` header with the value of the readable `XSRF-TOKEN` cookie. Secrets rotate, and reuse of an old one ends the session. Roles and blocks are read from the database on every request. Password changes, resets and blocks end other sessions at once.
+
+**Staff.** Roles are listed in `config/permissions.js`. In production staff must use two-step sign-in, and sensitive changes ask for the password again after 15 minutes. Google sign-in only ever creates or opens customer accounts.
+
+**Email.** Messages are stored in the database first and sent by a worker, so a restart loses nothing. Failed messages are retried and can be sent again from the admin pages. In development they are written to `.mail/` instead of being sent.
+
+**Logs.** In production every log line is one JSON object, with secrets removed. `ERROR_WEBHOOK_URL` can receive error alerts.
 
 GitHub workflows run the tests against a temporary MongoDB; the frontend also runs lint and build.
 
