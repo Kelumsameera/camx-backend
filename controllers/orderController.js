@@ -31,9 +31,10 @@ function adminOrder(order) {
 
 // Customers never receive staff identities, audit notes or checkout internals.
 function customerOrder(order) {
-  const { idempotencyKey, idempotencyScope, requestFingerprint, paymentAudit, cancelledBy, tillSession, attribution, statusHistory, bankTransfer, __v, ...rest } = order.toObject();
+  const { location, items, idempotencyKey, idempotencyScope, requestFingerprint, paymentAudit, cancelledBy, tillSession, attribution, statusHistory, bankTransfer, __v, ...rest } = order.toObject();
   return {
     ...rest,
+    items: items.map(({ locations, ...item }) => item),
     statusHistory: (statusHistory || []).map(({ status, at }) => ({ status, at })),
     ...(bankTransfer ? { bankTransfer: { ...bankTransfer, audit: undefined } } : {}),
     canReturn: order.status === "delivered" && !returnRequestOf(order) && Date.now() - deliveredAt(order) < RETURN_WINDOW_DAYS * 86400000,

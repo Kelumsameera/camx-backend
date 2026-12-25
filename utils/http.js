@@ -1,7 +1,12 @@
 import crypto from "node:crypto";
+import mongoose from "mongoose";
 import logger from "./logger.js";
+import { sanitizeText } from "./xssSanitizer.js";
 
 export const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+
+export const plain = (value, max = 500) => (typeof value === "string" ? sanitizeText(value).trim().slice(0, max) : "");
+export const inTransaction = async (work) => { let result; await mongoose.connection.transaction(async (session) => { result = await work(session); }); return result; };
 
 // Wraps a request handler: known problems become their own answer, anything else is logged and stays private.
 export const guard = (work, duplicate = "This was already saved.") => async (req, res) => {

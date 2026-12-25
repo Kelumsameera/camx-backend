@@ -94,6 +94,8 @@ const productSchema = new mongoose.Schema(
       default: 0,
       min: [0, "Stock cannot be negative"],
     },
+    // Part of `stock` kept away from the main store. Changed only by utils/locations.js.
+    stockElsewhere: { type: [{ _id: false, location: String, variantSku: { type: String, default: "" }, quantity: { type: Number, min: 0 } }], default: undefined, select: false },
     isAvailable: {
       type: Boolean,
       default: true,

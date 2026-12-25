@@ -55,6 +55,7 @@ const userSchema = new mongoose.Schema(
       enum: ROLES,
       default: "customer",
     },
+    location: { type: String, trim: true, maxlength: 20, default: "" }, // The only branch whose till this person may open. Empty: any.
     isBlocked: {
       type: Boolean,
       default: false,

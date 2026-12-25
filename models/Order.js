@@ -30,6 +30,7 @@ const orderItemSchema = new mongoose.Schema(
     serials: { type: [String], default: undefined },
     warrantyMonths: { type: Number, default: null }, // What was promised when it was sold.
     preorder: { type: Boolean, default: false }, // Sold before it was in stock; stock is taken when it is prepared.
+    locations: { type: [{ _id: false, location: String, quantity: Number }], default: undefined }, // Where the units were taken from.
     restockedQuantity: { type: Number, default: 0, min: 0 },
     image: {
       type: String,
@@ -63,6 +64,7 @@ const orderSchema = new mongoose.Schema(
     cancelledBy: { type: String },
     cancelledAt: { type: Date },
     paidAt: { type: Date },
+    location: { type: String, default: null }, // The branch of a till sale.
     tillSession: { type: mongoose.Schema.Types.ObjectId, ref: "CashierSession", default: null, index: true },
     paymentAudit: [{ actorEmail: String, reason: String, verifiedAmount: Number, at: Date }],
 

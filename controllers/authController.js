@@ -34,7 +34,7 @@ const emailOf = (value) => (isValidEmail(value) && value.length <= 254 ? value.t
 export function profileOf(user) {
   const { _id, email, firstName, lastName, role, isEmailVerified, isBlocked, image, phone, addresses } = user;
   const staff = isStaffRole(role);
-  return { _id, id: _id, email, firstName, lastName, role, isEmailVerified, isBlocked, image, phone: phone || "", addresses: addresses || [], hasPassword: user.passwordSet !== false, googleLinked: Boolean(user.googleId), mfaEnabled: Boolean(user.mfa?.enabled), ...(staff ? { permissions: permissionsOf(role), mfaSetupRequired: !user.mfa?.enabled && mfaRequired() } : {}) };
+  return { _id, id: _id, email, firstName, lastName, role, isEmailVerified, isBlocked, image, phone: phone || "", addresses: addresses || [], hasPassword: user.passwordSet !== false, googleLinked: Boolean(user.googleId), mfaEnabled: Boolean(user.mfa?.enabled), ...(staff ? { permissions: permissionsOf(role), location: user.location || "", mfaSetupRequired: !user.mfa?.enabled && mfaRequired() } : {}) };
 }
 
 export const notifySecurity = (user, change) => queueEmailSafely({ to: user.email, template: "security_change", data: { change, time: whenText(), url: storeUrl("/account/security") } });

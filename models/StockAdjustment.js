@@ -4,6 +4,7 @@ const schema = new mongoose.Schema({
   number: { type: String, required: true, unique: true },
   type: { type: String, enum: ["correction", "damaged", "returned", "supplier_return"], required: true },
   productId: { type: String, required: true }, variantSku: { type: String, default: "" }, name: String,
+  location: { type: String, default: "main" },
   change: { type: Number, required: true },
   reason: { type: String, required: [true, "Give a reason."], trim: true, maxlength: 500 },
   serials: [String],

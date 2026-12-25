@@ -4,17 +4,18 @@ import Order from "../models/Order.js";
 import Product from "../models/Product.js";
 import PurchaseOrder from "../models/PurchaseOrder.js";
 import SerialNumber from "../models/SerialNumber.js";
+import StockTransfer from "../models/StockTransfer.js";
 import StockAdjustment from "../models/StockAdjustment.js";
 import Supplier from "../models/Supplier.js";
 import { parsePagination } from "../middleware/validate.js";
-import { fail, guard, newNumber } from "../utils/http.js";
+import { fail, guard, inTransaction, newNumber } from "../utils/http.js";
 import { cents } from "../utils/orderFinancials.js";
 import { addSerials, readSerials, sellSerials, setSerialStatus } from "../utils/serials.js";
-import { moveStock } from "../utils/stock.js";
+import { needLocation } from "../utils/locations.js";
+import { describeProduct, moveStock } from "../utils/stock.js";
 import { sanitizeText } from "../utils/xssSanitizer.js";
 
 const text = (value, max = 500) => (typeof value === "string" ? sanitizeText(value).slice(0, max) : "");
-const inTransaction = async (work) => { let result; await mongoose.connection.transaction(async (session) => { result = await work(session); }); return result; };
 const paged = (Model, filterOf, shape = (query) => query) => guard(async (req, res) => {
   const { page, limit, skip } = parsePagination(req, 25, 100);
   const filter = filterOf(req.query);
@@ -32,13 +33,6 @@ export const updateSupplier = guard(async (req, res) => {
   return res.json(supplier);
 }, "A supplier with that name already exists.");
 
-async function describe({ productId, variantSku }) {
-  const product = typeof productId === "string" ? await Product.findOne({ productId }).lean() : null;
-  if (!product) throw fail(400, "Choose a product for every line.");
-  const option = product.variants?.find((variant) => variant.sku === variantSku);
-  if (product.variants?.length && !option) throw fail(400, `Choose an option of ${product.name}.`);
-  return { productId, variantSku: option?.sku || "", name: [product.name, option?.name].filter(Boolean).join(", ") };
-}
 async function readPurchase(body) {
   const supplier = mongoose.isValidObjectId(body.supplier) ? await Supplier.findById(body.supplier) : null;
   if (!supplier) throw fail(400, "Choose a supplier.");
@@ -46,7 +40,7 @@ async function readPurchase(body) {
   const items = [];
   for (const item of body.items) {
     if (!Number.isSafeInteger(item?.quantity) || item.quantity < 1 || item.quantity > 100000) throw fail(400, "Enter a whole number for every quantity.");
-    items.push({ ...await describe(item), quantity: item.quantity, unitCost: cents(item.unitCost, "Unit cost") / 100 });
+    items.push({ ...await describeProduct(item), quantity: item.quantity, unitCost: cents(item.unitCost, "Unit cost") / 100 });
   }
   if (new Set(items.map((item) => `${item.productId}|${item.variantSku}`)).size !== items.length) throw fail(400, "A product is listed twice.");
   const expectedAt = body.expectedAt ? new Date(body.expectedAt) : null;
@@ -81,6 +75,7 @@ export const receiveGoods = guard(async (req, res) => {
   if (earlier) return res.json(earlier);
   const lines = (Array.isArray(req.body.items) ? req.body.items : []).filter((line) => line?.quantity);
   if (!lines.length) throw fail(400, "Enter what arrived.");
+  const { code: location } = await needLocation(req.body.location);
   const receipt = await inTransaction(async (session) => {
     const order = await PurchaseOrder.findOne({ number: req.params.number }).session(session);
     if (!order) throw fail(404, "Purchase order not found.");
@@ -93,9 +88,9 @@ export const receiveGoods = guard(async (req, res) => {
       if (!Number.isSafeInteger(line.quantity) || line.quantity < 1 || line.quantity > item.quantity - item.received) throw fail(409, `${item.name}: at most ${item.quantity - item.received} can still be received.`);
       const unitCost = line.unitCost === undefined ? item.unitCost : cents(line.unitCost, "Unit cost") / 100;
       const serials = readSerials(line.serials);
-      const product = await moveStock({ productId: item.productId, variantSku: item.variantSku, change: line.quantity, reason: "received", session, actorEmail: req.user.email, reference: number, unitCost });
+      const product = await moveStock({ productId: item.productId, variantSku: item.variantSku, change: line.quantity, location, reason: "received", session, actorEmail: req.user.email, reference: number, unitCost });
       if ((product.trackSerials || serials.length) && serials.length !== line.quantity) throw fail(400, `${item.name}: enter ${line.quantity} serial numbers.`);
-      await addSerials({ serials, product, variantSku: item.variantSku, receipt: number, session, actorEmail: req.user.email });
+      await addSerials({ serials, product, variantSku: item.variantSku, receipt: number, location, session, actorEmail: req.user.email });
       // Average cost of everything on hand, so valuation follows what was really paid.
       const before = product.stock - line.quantity;
       const { costPrice: earlierCost } = await Product.findOne({ productId: item.productId }).select("+costPrice").session(session).lean();
@@ -106,7 +101,7 @@ export const receiveGoods = guard(async (req, res) => {
     }
     order.status = order.items.every((item) => item.received >= item.quantity) ? "received" : "partial";
     await order.save({ session });
-    const [saved] = await GoodsReceipt.create([{ number, key, purchaseOrder: order._id, orderNumber: order.number, supplierName: order.supplierName, items, supplierInvoice: text(req.body.supplierInvoice, 100), note: text(req.body.note, 1000), receivedBy: req.user.email }], { session });
+    const [saved] = await GoodsReceipt.create([{ number, key, purchaseOrder: order._id, orderNumber: order.number, supplierName: order.supplierName, items, location, supplierInvoice: text(req.body.supplierInvoice, 100), note: text(req.body.note, 1000), receivedBy: req.user.email }], { session });
     return saved;
   });
   return res.status(201).json(receipt);
@@ -120,7 +115,8 @@ export const createAdjustment = guard(async (req, res) => {
   if ((["damaged", "supplier_return"].includes(type) && change > 0) || (type === "returned" && change < 0)) throw fail(400, "The number does not fit what happened.");
   const serials = readSerials(req.body.serials);
   if (serials.length && serials.length !== Math.abs(change)) throw fail(400, `Enter ${Math.abs(change)} serial numbers or none.`);
-  return res.status(201).json(await StockAdjustment.create({ number: newNumber("ADJ"), type, ...await describe(req.body), change, serials, reason: text(req.body.reason), requestedBy: req.user.email }));
+  const { code: location } = await needLocation(req.body.location);
+  return res.status(201).json(await StockAdjustment.create({ location, number: newNumber("ADJ"), type, ...await describeProduct(req.body), change, serials, reason: text(req.body.reason), requestedBy: req.user.email }));
 });
 // Stock only moves when someone approves it. Except for an admin, that has to be a second person.
 export const decideAdjustment = (approve) => guard(async (req, res) => {
@@ -132,10 +128,10 @@ export const decideAdjustment = (approve) => guard(async (req, res) => {
     if (!claimed) throw fail(409, "This adjustment was already decided.");
     if (approve) {
       const reason = entry.type === "correction" ? "adjustment" : entry.type;
-      const product = await moveStock({ productId: entry.productId, variantSku: entry.variantSku, change: entry.change, reason, session, actorEmail: req.user.email, reference: entry.number, note: entry.reason });
-      if (entry.serials.length && entry.change > 0) await addSerials({ serials: entry.serials, product, variantSku: entry.variantSku, receipt: entry.number, session, actorEmail: req.user.email });
+      const product = await moveStock({ productId: entry.productId, variantSku: entry.variantSku, change: entry.change, location: entry.location, reason, session, actorEmail: req.user.email, reference: entry.number, note: entry.reason });
+      if (entry.serials.length && entry.change > 0) await addSerials({ serials: entry.serials, product, variantSku: entry.variantSku, receipt: entry.number, location: entry.location, session, actorEmail: req.user.email });
       else if (entry.serials.length) {
-        const updated = await setSerialStatus(entry.productId, entry.serials, entry.type === "supplier_return" ? "supplier" : "faulty", entry.number, req.user.email, session);
+        const updated = await setSerialStatus(entry.productId, entry.serials, entry.type === "supplier_return" ? "supplier" : "faulty", entry.number, req.user.email, session, entry.location);
         if (updated.modifiedCount !== entry.serials.length) throw fail(409, "One of the serial numbers is not in stock.");
       }
     }
@@ -172,7 +168,8 @@ export const valuation = guard(async (req, res) => {
     retail: { $sum: { $cond: [{ $gt: [{ $size: { $ifNull: ["$variants", []] } }, 0] }, { $sum: { $map: { input: "$variants", in: { $multiply: ["$$this.stock", "$$this.price"] } } } }, { $multiply: ["$stock", "$price"] }] } },
   } }]);
   const { _id, ...totals } = row || { products: 0, units: 0, cost: 0, withoutCost: 0, retail: 0 };
-  return res.json({ ...totals, cost: Math.round(totals.cost * 100) / 100, retail: Math.round(totals.retail * 100) / 100 });
+  const [moving] = await StockTransfer.aggregate([{ $match: { status: "sent" } }, { $unwind: "$items" }, { $group: { _id: null, units: { $sum: "$items.quantity" }, cost: { $sum: { $multiply: ["$items.quantity", { $ifNull: ["$items.unitCost", 0] }] } } } }]);
+  return res.json({ ...totals, inTransit: { units: moving?.units || 0, cost: Math.round((moving?.cost || 0) * 100) / 100 }, cost: Math.round(totals.cost * 100) / 100, retail: Math.round(totals.retail * 100) / 100 });
 });
 
 // An in-store EAN-13 (prefix 20 is reserved for use inside a shop) for a product that has no barcode of its own.

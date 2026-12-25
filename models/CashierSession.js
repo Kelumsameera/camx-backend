@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 const cents = { type: Number, default: 0 };
 const schema = new mongoose.Schema({
   cashierEmail: { type: String, required: true, lowercase: true },
+  location: { type: String, default: "main" },
   status: { type: String, enum: ["open", "closed"], default: "open" },
   openingCents: { type: Number, required: true, min: 0 },
   cashCents: cents, cardCents: cents, sales: { type: Number, default: 0 }, inCents: cents, outCents: cents,

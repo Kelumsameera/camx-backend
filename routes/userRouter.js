@@ -1,6 +1,7 @@
 import express from "express";
 import * as auth from "../controllers/authController.js";
 import { getAllUsers, updateUserRole, updateUserStatus } from "../controllers/userController.js";
+import { setStaffLocation } from "../controllers/locationController.js";
 import { getProfile, updateProfile, saveAddress, deleteAddress, getBag, saveBag, deleteAccount } from "../controllers/accountController.js";
 import { validateObjectId } from "../middleware/validate.js";
 import { allow, requireAuth, requireRecentAuth } from "../middleware/auth.js";
@@ -46,6 +47,7 @@ userRouter.put("/bag", requireAuth, saveBag);
 // Administration
 userRouter.get("/all", allow("customers.read"), getAllUsers);
 userRouter.put("/status/:email", allow("customers.manage"), requireRecentAuth, updateUserStatus);
+userRouter.put("/location/:email", allow("staff"), setStaffLocation);
 userRouter.put("/role/:email", allow("staff"), requireRecentAuth, updateUserRole);
 
 export default userRouter;

@@ -11,7 +11,8 @@ import Coupon from "../models/Coupon.js";
 import PaymentTransaction from "../models/PaymentTransaction.js";
 import CashierSession from "../models/CashierSession.js";
 import { readSerials, returnSerials, sellSerials } from "./serials.js";
-import { moveStock } from "./stock.js";
+import { changeStock } from "./stock.js";
+import { listLocations, MAIN, placeStock } from "./locations.js";
 import { takesPreorder } from "./productExtras.js";
 import { allowedTransitions } from "./orderStatus.js";
 import { calculateFinancials, cents, discountPercentage } from "./orderFinancials.js";
@@ -131,6 +132,10 @@ export async function createOrderTransaction(checkout) {
       const pricedProducts = [];
       const tracked = new Set();
       const items = [];
+      // A till sells what is in its own branch. An online order is filled from wherever the goods are.
+      const open = checkout.isPOS ? await CashierSession.findOne({ cashierEmail: checkout.userEmail, status: "open" }).session(session) : null;
+      if (checkout.isPOS && !open) throw new OrderError(409, "Open your till before selling.");
+      const branch = open ? open.location || MAIN : undefined;
       for (const item of checkout.items) {
         const line = resolveLine(await Product.findOne({ productId: item.productId }, null, { session }), item);
         if (line.preorder) {
@@ -138,17 +143,18 @@ export async function createOrderTransaction(checkout) {
           if (taken.modifiedCount !== 1) throw new OrderError(400, `Pre-orders are full: ${item.productId}.`);
         }
         const filter = line.preorder ? { productId: item.productId } : { productId: item.productId, stock: { $gte: item.quantity }, ...(line.variantSku ? { variants: { $elemMatch: { sku: line.variantSku, stock: { $gte: item.quantity } } } } : {}) };
-        const product = line.preorder ? await Product.findOne(filter, null, { session }) : await Product.findOneAndUpdate(filter, { $inc: { stock: -item.quantity, ...(line.variantSku ? { "variants.$.stock": -item.quantity } : {}) } }, { session, returnDocument: "after" });
+        const product = line.preorder ? await Product.findOne(filter, null, { session }) : await Product.findOneAndUpdate(filter, { $inc: { stock: -item.quantity, ...(line.variantSku ? { "variants.$.stock": -item.quantity } : {}) } }, { session, returnDocument: "after" }).select("+stockElsewhere");
         if (!product) throw new OrderError(400, `Product unavailable or insufficient stock: ${item.productId}.`);
         const level = product.reorderLevel ?? 5;
         if (!line.preorder && product.stock <= level && product.stock + item.quantity > level) crossed.push({ name: product.name, stock: product.stock });
-        if (!line.preorder) movements.push({ productId: item.productId, productName: product.name, variantSku: line.variantSku, change: -item.quantity, reason: "order", actorEmail: checkout.userEmail });
+        const parts = line.preorder ? undefined : await placeStock({ product, variantSku: line.variantSku, change: -item.quantity, location: branch, session });
+        for (const part of parts || []) movements.push({ productId: item.productId, productName: product.name, variantSku: line.variantSku, change: -part.quantity, location: part.location, reason: "order", actorEmail: checkout.userEmail });
         if (product.stock === 0 && !product.preorder?.enabled) await Product.updateOne({ productId: item.productId }, { $set: { isAvailable: false } }, { session });
         if (product.trackSerials) tracked.add(product.productId);
         const price = checkout.agreed ? checkout.agreed.prices[`${item.productId}|${line.variantSku}`] : line.price;
         if (!Number.isFinite(price) || price < 0) throw new OrderError(409, "Product pricing is unavailable.");
         pricedProducts.push({ price, quantity: item.quantity, shippingOptions: product.shippingOptions });
-        items.push({ productId: product.productId, name: product.name, variantSku: line.variantSku, variantName: line.variantName, quantity: item.quantity, unitPrice: price, image: line.image, preorder: line.preorder, warrantyMonths: product.warranty?.months || null });
+        items.push({ productId: product.productId, name: product.name, variantSku: line.variantSku, variantName: line.variantName, quantity: item.quantity, unitPrice: price, image: line.image, preorder: line.preorder, locations: parts, warrantyMonths: product.warranty?.months || null });
       }
       if (checkout.isPOS) for (const item of items) {
         const wanted = checkout.serials?.[`${item.productId}|${item.variantSku}`] || [];
@@ -169,7 +175,7 @@ export async function createOrderTransaction(checkout) {
         for (const item of items) if (item.serials) await sellSerials({ serials: item.serials, item, orderId, session, actorEmail: checkout.userEmail });
       }
       const order = new Order({
-        orderId, tillSession: till?._id || null,
+        orderId, tillSession: till?._id || null, location: branch || null,
         ...identity, requestFingerprint: checkout.fingerprint,
         attribution: checkout.attribution,
         ...checkout.customer, userEmail: checkout.userEmail,
@@ -203,6 +209,7 @@ export async function createOrderTransaction(checkout) {
 export async function restockItems(order, lines, session, actorEmail, reason = "refunded") {
   // Orders restocked before quantities were tracked only carry the flag.
   if (order.stockRestored && lines.length) throw new OrderError(409, "Those items were already returned to stock.");
+  const open = new Set((await listLocations()).filter((entry) => entry.active).map((entry) => entry.code));
   for (const line of lines) {
     const item = order.items.find((entry) => entry.productId === line.productId && (entry.variantSku || "") === (line.variantSku || ""));
     if (!item || !Number.isSafeInteger(line.quantity) || line.quantity <= 0 || line.quantity > item.quantity - (item.restockedQuantity || 0)) throw new OrderError(409, "Those items were already returned to stock.");
@@ -211,13 +218,29 @@ export async function restockItems(order, lines, session, actorEmail, reason = "
       item.restockedQuantity = (item.restockedQuantity || 0) + line.quantity;
       continue;
     }
-    const update = await Product.updateOne({ productId: item.productId }, [{ $set: {
+    const product = await Product.findOneAndUpdate({ productId: item.productId }, [{ $set: {
       isAvailable: { $cond: [{ $lte: ["$stock", 0] }, true, "$isAvailable"] },
       stock: { $add: ["$stock", line.quantity] },
       ...(item.variantSku ? { variants: { $map: { input: "$variants", as: "variant", in: { $cond: [{ $eq: ["$$variant.sku", item.variantSku] }, { $mergeObjects: ["$$variant", { stock: { $add: ["$$variant.stock", line.quantity] } }] }, "$$variant"] } } } } : {}),
-    } }], { session, updatePipeline: true });
-    if (update.matchedCount !== 1) throw new OrderError(409, "An order product no longer exists. Inventory reconciliation is required.");
-    await InventoryLog.create([{ productId: item.productId, productName: item.name, variantSku: item.variantSku || "", change: line.quantity, reason, orderId: order.orderId, actorEmail }], { session });
+    } }], { session, updatePipeline: true, returnDocument: "after" }).select("+stockElsewhere");
+    if (!product) throw new OrderError(409, "An order product no longer exists. Inventory reconciliation is required.");
+    // Units go back where they came from, or to the main store when that branch has closed.
+    let skip = item.restockedQuantity || 0;
+    let left = line.quantity;
+    const parts = {};
+    for (const { location, quantity } of item.locations?.length ? item.locations : [{ location: MAIN, quantity: item.quantity }]) {
+      const units = Math.min(left, Math.max(0, quantity - skip));
+      skip = Math.max(0, skip - quantity);
+      left -= units;
+      const code = open.has(location) ? location : MAIN;
+      if (units) parts[code] = (parts[code] || 0) + units;
+    }
+    let current = product;
+    for (const [location, quantity] of Object.entries(parts)) {
+      await placeStock({ product: current, variantSku: item.variantSku || "", change: quantity, location, session });
+      current = await Product.findOne({ productId: item.productId }).select("+stockElsewhere").session(session);
+      await InventoryLog.create([{ productId: item.productId, productName: item.name, variantSku: item.variantSku || "", change: quantity, location, reason, orderId: order.orderId, actorEmail }], { session });
+    }
     item.restockedQuantity = (item.restockedQuantity || 0) + line.quantity;
     if (item.serials?.length && item.restockedQuantity >= item.quantity) await returnSerials(order, item, session, actorEmail);
   }
@@ -235,9 +258,10 @@ export async function reserveAgain(order, session) {
     if (!source || source.stock < item.quantity) return false;
   }
   for (const item of order.items) {
-    const product = await Product.findOneAndUpdate({ productId: item.productId, ...(item.variantSku ? { "variants.sku": item.variantSku } : {}) }, { $inc: { stock: -item.quantity, ...(item.variantSku ? { "variants.$.stock": -item.quantity } : {}) } }, { session, returnDocument: "after" });
+    const product = await Product.findOneAndUpdate({ productId: item.productId, ...(item.variantSku ? { "variants.sku": item.variantSku } : {}) }, { $inc: { stock: -item.quantity, ...(item.variantSku ? { "variants.$.stock": -item.quantity } : {}) } }, { session, returnDocument: "after" }).select("+stockElsewhere");
+    item.locations = await placeStock({ product, variantSku: item.variantSku || "", change: -item.quantity, session });
     if (product.stock === 0) await Product.updateOne({ productId: item.productId }, { $set: { isAvailable: false } }, { session });
-    await InventoryLog.create([{ productId: item.productId, productName: item.name, variantSku: item.variantSku || "", change: -item.quantity, reason: "order", orderId: order.orderId, actorEmail: "system" }], { session });
+    await InventoryLog.insertMany(item.locations.map((part) => ({ productId: item.productId, productName: item.name, variantSku: item.variantSku || "", change: -part.quantity, location: part.location, reason: "order", orderId: order.orderId, actorEmail: "system" })), { session });
     item.restockedQuantity = 0;
   }
   if (order.couponCode) await Coupon.updateOne({ code: order.couponCode }, { $inc: { usedCount: 1 } }, { session });
@@ -302,7 +326,7 @@ export async function advanceOrder(orderId, status, actorEmail, { note, courier,
   return inOrderTransaction({ orderId }, async (order, session) => {
     if (!allowedTransitions(order).includes(status)) throw new OrderError(409, `This order cannot move from ${order.status} to ${status}. Check its payment and current status.`);
     if (["processing", "packed", "shipped"].includes(status)) for (const item of order.items.filter((entry) => entry.preorder)) {
-      await moveStock({ productId: item.productId, variantSku: item.variantSku, change: -item.quantity, reason: "preorder", session, actorEmail, reference: order.orderId });
+      item.locations = (await changeStock({ productId: item.productId, variantSku: item.variantSku, change: -item.quantity, location: null, reason: "preorder", session, actorEmail, reference: order.orderId })).parts;
       item.preorder = false;
     }
     order.status = status;

@@ -5,6 +5,7 @@ import Category from "../models/Category.js";
 import InventoryLog from "../models/InventoryLog.js";
 import Review from "../models/review.js";
 import { can } from "../middleware/auth.js";
+import { stockByLocation } from "../utils/locations.js";
 import { readExtras } from "../utils/productExtras.js";
 import { sanitizeHtml, sanitizeText, sanitizeSpecifications } from "../utils/xssSanitizer.js";
 import { parsePagination } from "../middleware/validate.js";
@@ -44,6 +45,27 @@ function readDetails(body) {
 }
 
 const logStock = (product, change, reason, actorEmail) => (change ? InventoryLog.create({ productId: product.productId, productName: product.name, change, reason, actorEmail }).catch((error) => logger.error("Inventory log failed", error)) : null);
+
+// `stockBefore` is what the form showed when it was opened. A number the editor did not touch keeps its current value.
+function keepStock(existing, update, body) {
+  const stale = () => { throw Object.assign(new Error("The stock changed while you were editing. Reload the product and try again."), { statusCode: 409 }); };
+  const settle = (entered, before, current) => { if (!Number.isSafeInteger(before)) return entered; if (entered === before) return current; if (before !== current) stale(); return entered; };
+  if (update.variants?.length) {
+    update.variants = update.variants.map((variant) => {
+      const old = existing.variants.find((entry) => entry.sku === variant.sku);
+      return old ? { ...variant, stock: settle(variant.stock, body.variants.find((entry) => String(entry?.sku ?? "").trim() === variant.sku)?.stockBefore, old.stock) } : variant;
+    });
+    update.stock = update.variants.reduce((sum, variant) => sum + variant.stock, 0);
+  } else update.stock = settle(update.stock, body.stockBefore, existing.stock);
+  const preorder = update["preorder.enabled"] ?? existing.preorder?.enabled;
+  if ((body.isAvailable === undefined || update.variants?.length) && !preorder) update.isAvailable = update.stock > 0;
+  for (const sku of new Set((existing.stockElsewhere || []).filter((entry) => entry.quantity).map((entry) => entry.variantSku || ""))) {
+    const total = sku ? update.variants ? update.variants.find((variant) => variant.sku === sku)?.stock ?? 0 : existing.variants.find((variant) => variant.sku === sku)?.stock ?? 0 : update.variants?.length ? 0 : update.stock;
+    const { main, ...others } = stockByLocation(existing, sku);
+    const away = Object.values(others).reduce((sum, quantity) => sum + quantity, 0);
+    if (total < away) throw Object.assign(new Error(`${away} of these are at other locations. Move or adjust them there first.`), { statusCode: 409 });
+  }
+}
 
 function badInput(res, error) {
   if (error.code === 11000) return res.status(409).json({ success: false, message: "Another product already uses that SKU or product ID." });
@@ -252,7 +274,7 @@ export async function getProductById(req, res) {
 export async function updateProduct(req, res) {
   try {
 
-    const existingProduct = await Product.findOne({ productId: req.params.productId });
+    const existingProduct = await Product.findOne({ productId: req.params.productId }).select("+stockElsewhere");
     if (!existingProduct) return res.status(404).json({ success: false, message: "Product not found" });
 
     // Explicit DTO Allowlist (CAMX-014)
@@ -322,7 +344,12 @@ export async function updateProduct(req, res) {
     // Stock of a product with options is always the sum of its options.
     if (!updateDTO.variants && existingProduct.variants?.length) for (const field of ["stock", "price", "labelPrice"]) delete updateDTO[field];
 
-    const updatedProduct = await Product.findOneAndUpdate({ productId: req.params.productId }, { $set: updateDTO }, { returnDocument: "after", runValidators: true }).populate("category", "name slug");
+    const editsStock = updateDTO.stock !== undefined;
+    if (editsStock) keepStock(existingProduct, updateDTO, req.body);
+    // Stock is written as a total, so it must still be what it was a moment ago: a sale in between is never undone.
+    const unchanged = editsStock ? { stock: existingProduct.stock, ...(existingProduct.variants?.length ? { $and: existingProduct.variants.map(({ sku, stock }) => ({ variants: { $elemMatch: { sku, stock } } })) } : {}) } : {};
+    const updatedProduct = await Product.findOneAndUpdate({ productId: req.params.productId, ...unchanged }, { $set: updateDTO }, { returnDocument: "after", runValidators: true }).populate("category", "name slug");
+    if (!updatedProduct) return res.status(409).json({ success: false, message: "The stock changed while you were editing. Reload the product and try again." });
 
     if (updateDTO.stock !== undefined) await logStock(updatedProduct, updateDTO.stock - existingProduct.stock, "adjustment", req.user.email);
     logger.info("Product updated", { productId: req.params.productId });
